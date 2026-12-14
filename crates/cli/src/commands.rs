@@ -47,7 +47,11 @@ fn compress(args: CompressArgs) -> Result<()> {
             .with_context(|| format!("cannot read {}", f.path.display()))?;
     }
     manifest.save(&args.out)?;
-    eprintln!("job {} · {} files", manifest.job_id, manifest.entries.len());
+    eprintln!(
+        "job {} · {}",
+        manifest.job_id,
+        plural(manifest.entries.len(), "file")
+    );
     process(&mut manifest, &args.out)
 }
 

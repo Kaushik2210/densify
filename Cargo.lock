@@ -433,6 +433,11 @@ version = "0.1.0"
 [[package]]
 name = "densify-wasm"
 version = "0.1.0"
+dependencies = [
+ "densify-core",
+ "densify-image",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "either"
@@ -1545,8 +1550,6 @@ dependencies = [
 [[package]]
 name = "zenjxl-decoder"
 version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2d68502daf17b161b6fb73657f4a4c60ba5a0491846aae769e33b34dc5ec513"
 dependencies = [
  "aligned-vec",
  "array-init",

@@ -13,8 +13,8 @@ densify-core.workspace = true
 thiserror.workspace = true
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "webp"] }
 jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", "butteraugli-loop", "jpeg-reencoding", "rate-control"] }
-zenjxl-decoder = { version = "0.3.10", default-features = false, features = ["jpeg"] }
 jxl-oxide = { version = "0.12.6", default-features = false }
+zenjxl-decoder = { version = "0.3.10", default-features = false, features = ["jpeg"] }
 ssimulacra2 = { version = "0.5.1", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

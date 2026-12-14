@@ -14,11 +14,6 @@
 //! box (ignored by other decoders), so `restore_jpeg` can tell which decoder's
 //! result is the original, and refuses to guess when neither matches.
 
-use zenjxl_decoder::api::{
-    Endianness, ExtraChannel, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions,
-    JxlOutputBuffer, JxlPixelFormat, OwnedRawImage, ProcessingResult, Rect, states,
-};
-
 use crate::{ImageError, Result};
 
 /// Decoded JPEG XL pixels: interleaved, with the file's own channel layout
@@ -34,124 +29,140 @@ fn err(e: impl std::fmt::Display) -> ImageError {
     ImageError::DecodeOutput(e.to_string())
 }
 
-fn truncated() -> ImageError {
-    ImageError::DecodeOutput("file is truncated".into())
-}
+/// zenjxl-decoder. Upstream 0.3.10 reads the system clock while decoding, which
+/// panics in the browser; the workspace patches it (vendor/README.md).
+mod zen {
+    use super::{Decoded, err};
+    use crate::{ImageError, Result};
+    use zenjxl_decoder::api::{
+        Endianness, ExtraChannel, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions,
+        JxlOutputBuffer, JxlPixelFormat, OwnedRawImage, ProcessingResult, Rect, states,
+    };
 
-/// Decode the first frame into raw native-endian samples of `format`.
-fn zen_decode_raw(jxl: &[u8], format: JxlDataFormat) -> Result<Decoded<u8>> {
-    let mut input: &[u8] = jxl;
-    let decoder = JxlDecoder::<states::Initialized>::new(JxlDecoderOptions::default());
-    let mut decoder = match decoder.process(&mut input).map_err(err)? {
-        ProcessingResult::Complete { result } => result,
-        ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
-    };
-    let info = decoder.basic_info().clone();
-    let (width, height) = info.size;
-    let main_alpha = info
-        .extra_channels
-        .iter()
-        .position(|ec| ec.ec_type == ExtraChannel::Alpha);
-    let gray = decoder.current_pixel_format().color_type.is_grayscale();
-    let color_type = match (gray, main_alpha.is_some()) {
-        (true, false) => JxlColorType::Grayscale,
-        (true, true) => JxlColorType::GrayscaleAlpha,
-        (false, false) => JxlColorType::Rgb,
-        (false, true) => JxlColorType::Rgba,
-    };
-    let channels = color_type.samples_per_pixel();
-    let extra_format = JxlDataFormat::U8 { bit_depth: 8 };
-    decoder.set_pixel_format(JxlPixelFormat {
-        color_type,
-        color_data_format: Some(format),
-        extra_channel_format: (0..info.extra_channels.len())
-            .map(|i| (Some(i) != main_alpha).then_some(extra_format))
-            .collect(),
-    });
-    let extra_count = info.extra_channels.len() - usize::from(main_alpha.is_some());
+    fn truncated() -> ImageError {
+        ImageError::DecodeOutput("file is truncated".into())
+    }
 
-    let decoder = match decoder.process(&mut input).map_err(err)? {
-        ProcessingResult::Complete { result } => result,
-        ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
-    };
-    let row_bytes = width * channels * format.bytes_per_sample();
-    let mut output = OwnedRawImage::new_uninit((row_bytes, height)).map_err(err)?;
-    let mut extras: Vec<OwnedRawImage> = (0..extra_count)
-        .map(|_| OwnedRawImage::new_uninit((width, height)))
-        .collect::<std::result::Result<_, _>>()
-        .map_err(err)?;
-    let mut bufs: Vec<JxlOutputBuffer<'_>> = std::iter::once(&mut output)
-        .chain(extras.iter_mut())
-        .map(|img| {
-            let rect = Rect {
-                size: img.byte_size(),
-                origin: (0, 0),
-            };
-            JxlOutputBuffer::from_image_rect_mut(img.get_rect_mut(rect))
+    /// Decode the first frame into raw native-endian samples of `format`.
+    fn decode_raw(jxl: &[u8], format: JxlDataFormat) -> Result<Decoded<u8>> {
+        let mut input: &[u8] = jxl;
+        let decoder = JxlDecoder::<states::Initialized>::new(JxlDecoderOptions::default());
+        let mut decoder = match decoder.process(&mut input).map_err(err)? {
+            ProcessingResult::Complete { result } => result,
+            ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
+        };
+        let info = decoder.basic_info().clone();
+        let (width, height) = info.size;
+        let main_alpha = info
+            .extra_channels
+            .iter()
+            .position(|ec| ec.ec_type == ExtraChannel::Alpha);
+        let gray = decoder.current_pixel_format().color_type.is_grayscale();
+        let color_type = match (gray, main_alpha.is_some()) {
+            (true, false) => JxlColorType::Grayscale,
+            (true, true) => JxlColorType::GrayscaleAlpha,
+            (false, false) => JxlColorType::Rgb,
+            (false, true) => JxlColorType::Rgba,
+        };
+        let channels = color_type.samples_per_pixel();
+        let extra_format = JxlDataFormat::U8 { bit_depth: 8 };
+        decoder.set_pixel_format(JxlPixelFormat {
+            color_type,
+            color_data_format: Some(format),
+            extra_channel_format: (0..info.extra_channels.len())
+                .map(|i| (Some(i) != main_alpha).then_some(extra_format))
+                .collect(),
+        });
+        let extra_count = info.extra_channels.len() - usize::from(main_alpha.is_some());
+
+        let decoder = match decoder.process(&mut input).map_err(err)? {
+            ProcessingResult::Complete { result } => result,
+            ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
+        };
+        let row_bytes = width * channels * format.bytes_per_sample();
+        let mut output = OwnedRawImage::new_uninit((row_bytes, height)).map_err(err)?;
+        let mut extras: Vec<OwnedRawImage> = (0..extra_count)
+            .map(|_| OwnedRawImage::new_uninit((width, height)))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(err)?;
+        let mut bufs: Vec<JxlOutputBuffer<'_>> = std::iter::once(&mut output)
+            .chain(extras.iter_mut())
+            .map(|img| {
+                let rect = Rect {
+                    size: img.byte_size(),
+                    origin: (0, 0),
+                };
+                JxlOutputBuffer::from_image_rect_mut(img.get_rect_mut(rect))
+            })
+            .collect();
+        match decoder.process(&mut input, &mut bufs).map_err(err)? {
+            ProcessingResult::Complete { .. } => {}
+            ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
+        }
+        drop(bufs);
+        let mut samples = Vec::with_capacity(row_bytes * height);
+        for y in 0..height {
+            samples.extend_from_slice(output.row(y));
+        }
+        Ok(Decoded {
+            width: width as u32,
+            height: height as u32,
+            channels: channels as u32,
+            samples,
         })
-        .collect();
-    match decoder.process(&mut input, &mut bufs).map_err(err)? {
-        ProcessingResult::Complete { .. } => {}
-        ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
     }
-    drop(bufs);
-    let mut samples = Vec::with_capacity(row_bytes * height);
-    for y in 0..height {
-        samples.extend_from_slice(output.row(y));
+
+    pub fn u8(jxl: &[u8]) -> Result<Decoded<u8>> {
+        decode_raw(jxl, JxlDataFormat::U8 { bit_depth: 8 })
     }
-    Ok(Decoded {
-        width: width as u32,
-        height: height as u32,
-        channels: channels as u32,
-        samples,
-    })
-}
 
-fn zen_u8(jxl: &[u8]) -> Result<Decoded<u8>> {
-    zen_decode_raw(jxl, JxlDataFormat::U8 { bit_depth: 8 })
-}
+    pub fn u16(jxl: &[u8]) -> Result<Decoded<u16>> {
+        let d = decode_raw(
+            jxl,
+            JxlDataFormat::U16 {
+                endianness: Endianness::native(),
+                bit_depth: 16,
+            },
+        )?;
+        Ok(Decoded {
+            width: d.width,
+            height: d.height,
+            channels: d.channels,
+            samples: d
+                .samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_ne_bytes(c))
+                .collect(),
+        })
+    }
 
-fn zen_u16(jxl: &[u8]) -> Result<Decoded<u16>> {
-    let d = zen_decode_raw(
-        jxl,
-        JxlDataFormat::U16 {
-            endianness: Endianness::native(),
-            bit_depth: 16,
-        },
-    )?;
-    Ok(Decoded {
-        width: d.width,
-        height: d.height,
-        channels: d.channels,
-        samples: d
-            .samples
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_ne_bytes(c))
-            .collect(),
-    })
-}
+    pub fn f32(jxl: &[u8]) -> Result<Decoded<f32>> {
+        let d = decode_raw(
+            jxl,
+            JxlDataFormat::F32 {
+                endianness: Endianness::native(),
+            },
+        )?;
+        Ok(Decoded {
+            width: d.width,
+            height: d.height,
+            channels: d.channels,
+            samples: d
+                .samples
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_ne_bytes(c))
+                .collect(),
+        })
+    }
 
-fn zen_f32(jxl: &[u8]) -> Result<Decoded<f32>> {
-    let d = zen_decode_raw(
-        jxl,
-        JxlDataFormat::F32 {
-            endianness: Endianness::native(),
-        },
-    )?;
-    Ok(Decoded {
-        width: d.width,
-        height: d.height,
-        channels: d.channels,
-        samples: d
-            .samples
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_ne_bytes(c))
-            .collect(),
-    })
+    /// `Ok(None)` when the file holds no JPEG reconstruction data.
+    pub fn reconstruct(jxl: &[u8]) -> Result<Option<Vec<u8>>> {
+        zenjxl_decoder::reconstruct_jpeg(jxl).map_err(err)
+    }
 }
 
 fn oxide_render<T: jxl_oxide::FrameBufferSample + Default + Clone>(
@@ -190,20 +201,20 @@ fn all<T>(
 }
 
 pub fn decode_all_u8(jxl: &[u8]) -> Result<Vec<Decoded<u8>>> {
-    all(jxl, zen_u8, oxide_render::<u8>)
+    all(jxl, zen::u8, oxide_render::<u8>)
 }
 
 pub fn decode_all_u16(jxl: &[u8]) -> Result<Vec<Decoded<u16>>> {
-    all(jxl, zen_u16, oxide_render::<u16>)
+    all(jxl, zen::u16, oxide_render::<u16>)
 }
 
 /// First decoder that succeeds; for scoring and previews, not for exactness checks.
 pub fn decode_u8(jxl: &[u8]) -> Result<Decoded<u8>> {
-    zen_u8(jxl).or_else(|_| oxide_render(jxl))
+    zen::u8(jxl).or_else(|_| oxide_render(jxl))
 }
 
 pub fn decode_f32(jxl: &[u8]) -> Result<Decoded<f32>> {
-    zen_f32(jxl).or_else(|_| oxide_render(jxl))
+    zen::f32(jxl).or_else(|_| oxide_render(jxl))
 }
 
 /// Decode to 8-bit RGBA for previews (browsers can't show .jxl natively).
@@ -272,15 +283,19 @@ pub struct RestoredJpeg {
 /// and a mismatch is an error; without one (a file from another tool), the result
 /// is returned only if the decoders agree.
 pub fn restore_jpeg(jxl: &[u8]) -> Result<RestoredJpeg> {
-    let zen = zenjxl_decoder::reconstruct_jpeg(jxl);
-    if matches!(zen, Ok(None)) {
+    let zen = zen::reconstruct(jxl);
+    let oxide = oxide_reconstruct(jxl);
+    let no_jpeg_data = match &zen {
+        Ok(found) => found.is_none(),
+        Err(_) => matches!(oxide, Ok(None)),
+    };
+    if no_jpeg_data {
         return Err(ImageError::Unsupported(
             "this JPEG XL file was not made from a JPEG, so there is no original JPEG to restore"
                 .into(),
         ));
     }
-    let oxide = oxide_reconstruct(jxl);
-    let candidates: Vec<Vec<u8>> = [zen.ok().flatten(), oxide.ok()]
+    let candidates: Vec<Vec<u8>> = [zen.ok().flatten(), oxide.ok().flatten()]
         .into_iter()
         .flatten()
         .collect();
@@ -313,12 +328,16 @@ pub fn restore_jpeg(jxl: &[u8]) -> Result<RestoredJpeg> {
     }
 }
 
-fn oxide_reconstruct(jxl: &[u8]) -> Result<Vec<u8>> {
+/// `Ok(None)` when the file holds no JPEG reconstruction data.
+fn oxide_reconstruct(jxl: &[u8]) -> Result<Option<Vec<u8>>> {
+    use jxl_oxide::JpegReconstructionStatus as Status;
     let image = jxl_oxide::JxlImage::builder().read(jxl).map_err(err)?;
-    if image.jpeg_reconstruction_status() != jxl_oxide::JpegReconstructionStatus::Available {
-        return Err(err("no usable JPEG reconstruction data"));
+    match image.jpeg_reconstruction_status() {
+        Status::Available => {}
+        Status::Unavailable => return Ok(None),
+        _ => return Err(err("unusable JPEG reconstruction data")),
     }
     let mut out = Vec::new();
     image.reconstruct_jpeg(&mut out).map_err(err)?;
-    Ok(out)
+    Ok(Some(out))
 }

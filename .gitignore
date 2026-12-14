@@ -5,3 +5,4 @@
 /crates/wasm/pkg
 *.densify-tmp
 /densify-out
+/.claude

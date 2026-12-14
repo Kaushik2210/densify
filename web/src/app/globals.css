@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+/* Semantic tokens. Light and dark are designed as a pair; every text/surface pair
+   meets WCAG AA (4.5:1) in both. */
+:root {
+  --bg: #f5f5f2;
+  --surface: #ffffff;
+  --surface-2: #eeeeea;
+  --border: #d6d7d1;
+  --border-strong: #b9bbb3;
+  --text: #1a1c1e;
+  --muted: #565b60;
+  --accent: #0d6e66;
+  --accent-hover: #0a5952;
+  --accent-fg: #ffffff;
+  --accent-soft: #d3ece6;
+  --bar-in: #dcddd7;
+  --warn: #855400;
+  --warn-soft: #f6ead2;
+  --danger: #b0271b;
+  --danger-soft: #f8e0dc;
+  --focus: #0d6e66;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1011;
+    --surface: #15191b;
+    --surface-2: #1d2225;
+    --border: #2a3135;
+    --border-strong: #3c454a;
+    --text: #e7e9ea;
+    --muted: #9ba4a9;
+    --accent: #3fd0bc;
+    --accent-hover: #6ddccb;
+    --accent-fg: #052522;
+    --accent-soft: #10332f;
+    --bar-in: #2a3135;
+    --warn: #f0b74e;
+    --warn-soft: #33270f;
+    --danger: #ff8d7e;
+    --danger-soft: #3a1915;
+    --focus: #3fd0bc;
+    color-scheme: dark;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-bar-in: var(--bar-in);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  /* System stacks only: the page makes no font requests. */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+html {
+  background: var(--bg);
+  color: var(--text);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  line-height: 1.5;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes densify-spin {
+  to { transform: rotate(360deg); }
+}
+.spinner {
+  animation: densify-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
