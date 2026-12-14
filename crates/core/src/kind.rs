@@ -145,7 +145,14 @@ fn detect_isobmff(head: &[u8]) -> MediaKind {
     let end = box_size.clamp(16, head.len());
     let major = &head[8..12];
     // Compatible brands start after major brand (4) + minor version (4).
-    let compatible: Vec<&[u8]> = head.get(16..end).unwrap_or(&[]).chunks_exact(4).collect();
+    let compatible: Vec<&[u8]> = head
+        .get(16..end)
+        .unwrap_or(&[])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| b.as_slice())
+        .collect();
     let has =
         |brands: &[&[u8]]| brands.contains(&major) || compatible.iter().any(|b| brands.contains(b));
 
