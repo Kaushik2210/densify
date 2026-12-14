@@ -1,0 +1,7 @@
+/target
+**/node_modules
+/web/.next
+/web/out
+/crates/wasm/pkg
+*.densify-tmp
+/densify-out

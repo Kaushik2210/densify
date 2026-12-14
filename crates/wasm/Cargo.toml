@@ -1,0 +1,15 @@
+[package]
+name = "densify-wasm"
+description = "wasm-bindgen wrapper around densify-image for in-browser compression"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[lints]
+workspace = true

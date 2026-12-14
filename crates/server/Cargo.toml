@@ -1,0 +1,16 @@
+[package]
+name = "densify-server"
+description = "densify HTTP API: tus uploads, job queue, SSE progress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "densify-server"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
