@@ -19,9 +19,11 @@ serde_json.workspace = true
 rayon = "1.12.0"
 densify-image.workspace = true
 densify-video.workspace = true
+densify-phone = { workspace = true, features = ["native"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+densify-phone = { workspace = true, features = ["testkit"] }
 
 [lints]
 workspace = true

@@ -76,10 +76,17 @@ fn walk_dir(dir: &Path, exclude: Option<&Path>, out: &mut Vec<PathBuf>) -> Resul
 /// files, `x.jpg` and `x.png` side by side (both become `x.jxl`), or names that
 /// differ only in case (the same file on Windows and macOS). Give later ones a
 /// numeric suffix so no output ever collides with another.
+///
+/// A photo and a video never share an output name (photos become `.jxl` or
+/// keep their own extension; videos `.mp4`, `.mkv` or their own), so they are
+/// told apart: an iPhone's `IMG_0001.HEIC` and `IMG_0001.MOV` keep the name
+/// that pairs them as a Live Photo.
 fn dedupe_layouts(found: &mut [Found]) {
-    let key = |p: &Path| p.with_extension("").to_string_lossy().to_lowercase();
     let mut seen = HashSet::new();
     for f in found.iter_mut() {
+        let video = densify_core::MediaKind::detect_file(&f.path)
+            .is_ok_and(|k| k.category() == densify_core::Category::Video);
+        let key = |p: &Path| (video, p.with_extension("").to_string_lossy().to_lowercase());
         if seen.insert(key(&f.layout)) {
             continue;
         }
@@ -161,6 +168,28 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["IMG.jpg", "clip-1.mp4", "clip.MOV", "img-1.png"]);
+    }
+
+    #[test]
+    fn a_photo_and_a_video_of_the_same_name_keep_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("IMG_0001.HEIC"),
+            b"\0\0\0\x18ftypheic\0\0\0\0mif1heic",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("IMG_0001.MOV"),
+            b"\0\0\0\x14ftypqt  \0\0\0\0qt  ",
+        )
+        .unwrap();
+        let found = collect(&[root.path().to_path_buf()], None).unwrap();
+        let mut names: Vec<_> = found
+            .iter()
+            .map(|f| f.layout.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["IMG_0001.HEIC", "IMG_0001.MOV"]);
     }
 
     #[test]

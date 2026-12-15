@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { zipSync } from "fflate";
 import type { Picked } from "@/lib/collect";
 import { formatBytes, formatSaved, outputName } from "@/lib/format";
+import { findLivePhotos } from "@/lib/live";
 import { Pool, type CodecState } from "@/lib/pool";
 import type { JobResult, Settings } from "@/lib/protocol";
 import { Controls } from "./Controls";
@@ -10,7 +11,7 @@ import { DropZone } from "./DropZone";
 import { DownloadIcon, Spinner } from "./Icons";
 import { ResultList, type Item } from "./ResultList";
 
-const DEFAULTS: Settings = { mode: "visual", distance: 1.0, effort: 5, minGain: 0 };
+const DEFAULTS: Settings = { mode: "visual", distance: 1.0, effort: 5, minGain: 0, stripGps: false };
 
 function modeLabel(s: Settings) {
   return s.mode === "exact" ? "exact" : `visual d${s.distance.toFixed(1)}`;
@@ -73,7 +74,7 @@ export function Compressor() {
   useEffect(() => () => pool.current?.dispose(), []);
 
   const add = useCallback(
-    (picked: Picked[]) => {
+    async (picked: Picked[]) => {
       if (picked.length === 0) return;
       const s = settings;
       const added: Item[] = picked.map(({ file, path }) => ({
@@ -85,8 +86,19 @@ export function Compressor() {
         modeLabel: modeLabel(s),
       }));
       setItems((list) => [...list, ...added]);
+      // A Live Photo's still and video stay together: neither is compressed
+      // on its own here.
+      const pairs = await findLivePhotos(picked);
+      if (pairs.size > 0) {
+        const reason = (i: number) =>
+          `Live Photo with ${picked[pairs.get(i)!].path.split("/").pop()}: processed as a pair by the densify server or CLI, so the two stay linked`;
+        const paired = new Map([...pairs.keys()].map((i) => [added[i].id, reason(i)]));
+        setItems((list) =>
+          list.map((it) => (paired.has(it.id) ? { ...it, status: "skipped", reason: paired.get(it.id) } : it)),
+        );
+      }
       const p = getPool();
-      for (const it of added) p.add(it.id, it.file, s);
+      added.forEach((it, i) => pairs.has(i) || p.add(it.id, it.file, s));
     },
     [settings, getPool],
   );

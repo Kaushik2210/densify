@@ -71,13 +71,15 @@ fn not_done(status: &'static str, reason: String) -> Outcome {
 }
 
 /// Compress an image. `exact` selects exact mode; `distance` (0.5–3.0) applies
-/// to visual mode; `effort` is 1 (fast) – 9 (smallest).
+/// to visual mode; `effort` is 1 (fast) – 9 (smallest); `strip_gps` removes
+/// locations from the output's metadata.
 #[wasm_bindgen]
-pub fn compress(input: &[u8], exact: bool, distance: f32, effort: u8) -> Outcome {
+pub fn compress(input: &[u8], exact: bool, distance: f32, effort: u8, strip_gps: bool) -> Outcome {
     let options = Options {
         mode: if exact { Mode::Exact } else { Mode::Visual },
         distance: distance.clamp(0.5, 3.0),
         effort: effort.clamp(1, 9),
+        strip_gps,
     };
     match densify_image::compress(input, &options) {
         Ok(c) => {
@@ -115,20 +117,67 @@ pub fn is_worth_keeping(input_size: f64, output_size: f64, min_gain: f64) -> boo
     )
 }
 
-/// Category of a file from its first bytes: `"photo"`, `"heic"`, `"video"`,
-/// `"jxl"` or `"unsupported"`. Phone-specific categories come later.
-#[wasm_bindgen(js_name = detectCategory)]
-pub fn detect_category(head: &[u8]) -> String {
-    match MediaKind::detect(head).category() {
+fn category_name(c: Category) -> &'static str {
+    match c {
         Category::Photo => "photo",
         Category::Heic => "heic",
-        Category::Video | Category::DolbyVision => "video",
+        Category::Video => "video",
+        Category::DolbyVision => "dolby-vision",
         Category::LivePhoto => "live-photo",
         Category::MotionPhoto => "motion-photo",
         Category::Jxl => "jxl",
         Category::Unsupported => "unsupported",
     }
-    .into()
+}
+
+/// Category of a file from its first bytes alone: `"photo"`, `"heic"`,
+/// `"video"`, `"jxl"` or `"unsupported"`. Use [`classify`] when the whole
+/// file is at hand: a Motion Photo looks like any JPEG at the start.
+#[wasm_bindgen(js_name = detectCategory)]
+pub fn detect_category(head: &[u8]) -> String {
+    category_name(MediaKind::detect(head).category()).into()
+}
+
+/// Category of a whole file: also `"motion-photo"` (a photo with its video
+/// inside, which must not be compressed as a plain photo) and
+/// `"dolby-vision"`.
+#[wasm_bindgen]
+pub fn classify(data: &[u8]) -> String {
+    category_name(densify_phone::classify::classify(data).1).into()
+}
+
+/// The Live Photo identifier of a still (HEIC, JPEG) or its video (MOV), if
+/// it has one.
+#[wasm_bindgen(js_name = contentIdentifier)]
+pub fn content_identifier(data: &[u8]) -> Option<String> {
+    match MediaKind::detect(&data[..data.len().min(densify_core::kind::SNIFF_LEN)]) {
+        MediaKind::Jpeg | MediaKind::Heic => densify_phone::live::still_identifier(data),
+        MediaKind::Mov | MediaKind::Mp4 => densify_phone::live::video_identifier(data),
+        _ => None,
+    }
+}
+
+/// Pair Live Photo stills with their videos: by identifier, then by the
+/// same name in the same folder. `videos[i]` is 1 for a video, `ids[i]` empty
+/// when a file has no identifier. Returns `[still, video, still, video, ...]`
+/// as indexes into the lists.
+#[wasm_bindgen(js_name = pairLivePhotos)]
+pub fn pair_live_photos(names: Vec<String>, videos: Vec<u8>, ids: Vec<String>) -> Vec<u32> {
+    use densify_phone::live::{Candidate, Role, pair};
+    let candidates: Vec<Candidate> = names
+        .into_iter()
+        .zip(videos)
+        .zip(ids)
+        .map(|((name, video), id)| Candidate {
+            name,
+            role: if video == 1 { Role::Video } else { Role::Still },
+            content_id: (!id.is_empty()).then_some(id),
+        })
+        .collect();
+    pair(&candidates)
+        .into_iter()
+        .flat_map(|p| [p.still as u32, p.video as u32])
+        .collect()
 }
 
 /// A JPEG rebuilt from an exact-mode `.jxl`.

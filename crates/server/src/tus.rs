@@ -1,7 +1,8 @@
 //! Resumable uploads: the tus 1.0.0 protocol with the creation, termination
 //! and expiration extensions. tus-js-client talks to this from the browser.
 //!
-//! Only videos are accepted: the first bytes are checked as soon as they
+//! Only videos and phone photos (JPEG for Motion Photos and Live Photo
+//! stills, HEIC) are accepted: the first bytes are checked as soon as they
 //! arrive, so nothing else gets stored beyond a few hundred bytes.
 
 use std::io::SeekFrom;
@@ -70,11 +71,17 @@ fn expires(upload: &Upload) -> (&'static str, String) {
     ("upload-expires", http_date(upload.expires_at))
 }
 
-/// Videos densify can process, by their first bytes.
-pub(crate) fn is_video(kind: MediaKind) -> bool {
+/// What the server takes, by its first bytes: videos, and the photos phone
+/// media needs it for.
+pub(crate) fn is_accepted(kind: MediaKind) -> bool {
     matches!(
         kind,
-        MediaKind::Mp4 | MediaKind::Mov | MediaKind::Matroska | MediaKind::Avi
+        MediaKind::Mp4
+            | MediaKind::Mov
+            | MediaKind::Matroska
+            | MediaKind::Avi
+            | MediaKind::Jpeg
+            | MediaKind::Heic
     )
 }
 
@@ -269,13 +276,14 @@ pub async fn append(
             .await?
             .read_exact(&mut head)
             .await?;
-        if !is_video(MediaKind::detect(&head)) {
+        if !is_accepted(MediaKind::detect(&head)) {
             s.store.delete_upload(id).await?;
             let _ = tokio::fs::remove_file(&path).await;
-            info!(upload = %short(&id), "refused: not a video");
+            info!(upload = %short(&id), "refused: not a video or phone photo");
             return Err(ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "this isn't a video densify can process; it takes MP4, MOV, MKV, WebM and AVI files",
+                "this isn't a file this server processes; it takes MP4, MOV, MKV, WebM and \
+                 AVI videos, HEIC photos, Motion Photos and Live Photos",
             ));
         }
     }

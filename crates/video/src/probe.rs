@@ -57,6 +57,9 @@ pub struct Video {
     pub color: Color,
     pub interlaced: bool,
     pub dolby_vision: bool,
+    /// Dolby Vision (profile, base-layer compatibility id), when the file
+    /// has a configuration record.
+    pub dolby_vision_config: Option<(u32, u32)>,
     /// HDR10 mastering display, normalised to one string so two files compare.
     pub mastering_display: Option<String>,
     /// (MaxCLL, MaxFALL).
@@ -220,6 +223,13 @@ pub fn parse(json: &[u8]) -> Result<Probe> {
                 ),
                 dolby_vision: side_data(st, "DOVI configuration record").is_some()
                     || matches!(tag.as_str(), "dvh1" | "dvhe" | "dva1" | "dvav" | "dav1"),
+                dolby_vision_config: side_data(st, "DOVI configuration record").and_then(|d| {
+                    let n = |k: &str| d.get(k).and_then(Value::as_u64).map(|v| v as u32);
+                    Some((
+                        n("dv_profile")?,
+                        n("dv_bl_signal_compatibility_id").unwrap_or(0),
+                    ))
+                }),
                 mastering_display: side_data(st, "Mastering display metadata").and_then(mastering),
                 content_light: side_data(st, "Content light level metadata")
                     .and_then(content_light),

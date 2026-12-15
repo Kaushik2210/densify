@@ -808,3 +808,122 @@ async fn a_job_interrupted_by_a_restart_resumes_from_its_chunks() {
     );
     srv.shutdown().await.unwrap();
 }
+
+async fn post_job(addr: SocketAddr, body: &str) -> Resp {
+    http(
+        addr,
+        "POST",
+        "/api/jobs",
+        &[("Content-Type", "application/json")],
+        body.as_bytes(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_media_jobs_keep_live_photos_whole_and_split_motion_photos() {
+    use densify_phone::testkit;
+    if !has_ffmpeg() {
+        eprintln!("skipped: no suitable ffmpeg");
+        return;
+    }
+    let tools = densify_video::Tools::detect().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let srv = server(&data, &[("PRESET", "12")]).await;
+    let addr = srv.addr();
+    const ID: &str = "0B7C2D9E-4A61-4F3B-8C0D-5E6F7A8B9C0D";
+
+    // A plain photo belongs to the browser.
+    let photo = densify_image::jpeg::build::jpeg_with(None, None);
+    let up = upload(addr, &photo, "plain.jpg").await;
+    let r = post_job(addr, &format!(r#"{{"upload_id":"{up}","mode":"visual"}}"#)).await;
+    assert_eq!(r.status, 422, "{}", String::from_utf8_lossy(&r.body));
+    assert!(String::from_utf8_lossy(&r.body).contains("in your browser"));
+
+    // A Live Photo: two uploads, one job, both results carry the link.
+    let still = testkit::live_still_jpeg(Some(ID), true);
+    let mov = std::fs::read(testkit::live_mov(
+        &tools,
+        dir.path(),
+        "IMG_0001.MOV",
+        Some(ID),
+        true,
+    ))
+    .unwrap();
+    let still_up = upload(addr, &still, "IMG_0001.JPG").await;
+    let mov_up = upload(addr, &mov, "IMG_0001.MOV").await;
+    let r = post_job(
+        addr,
+        &format!(r#"{{"upload_id":"{still_up}","video_upload_id":"{mov_up}","mode":"visual","strip_gps":true}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let job = r.json();
+    assert_eq!(job["kind"], "live_photo");
+    let id = job["id"].as_str().unwrap().to_owned();
+    let last = follow(addr, &id, |_| false).await.pop().unwrap();
+    assert_eq!(last["status"], "done", "{last}");
+    assert_eq!(last["verification"]["content_id"], ID, "{last}");
+    let outputs = last["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2, "{last}");
+    assert_eq!(outputs[0]["file_name"], "IMG_0001.jxl");
+    let video_name = outputs[1]["file_name"].as_str().unwrap();
+    assert!(video_name.starts_with("IMG_0001."), "{video_name}");
+    let s = http(
+        addr,
+        "GET",
+        outputs[0]["download"].as_str().unwrap(),
+        &[],
+        b"",
+    )
+    .await;
+    let v = http(
+        addr,
+        "GET",
+        outputs[1]["download"].as_str().unwrap(),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!((s.status, v.status), (200, 200));
+    assert_eq!(s.header("content-type"), Some("image/jxl"));
+    assert_eq!(
+        densify_phone::live::still_identifier(&s.body).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(
+        densify_phone::live::video_identifier(&v.body).as_deref(),
+        Some(ID)
+    );
+    assert_eq!(densify_phone::quicktime::location(&v.body).unwrap(), None);
+    assert_eq!(
+        (s.body.len() + v.body.len()) as u64,
+        last["output_size"].as_u64().unwrap()
+    );
+
+    // A Motion Photo, split in two.
+    let clip = testkit::phone_clip(&tools, dir.path(), 2);
+    let mp = testkit::google_motion_photo(&clip, false);
+    let up = upload(addr, &mp, "PXL_20240601.MP.jpg").await;
+    let r = post_job(
+        addr,
+        &format!(r#"{{"upload_id":"{up}","mode":"visual","motion_photo":"split"}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["kind"], "motion_photo");
+    let id = r.json()["id"].as_str().unwrap().to_owned();
+    let last = follow(addr, &id, |_| false).await.pop().unwrap();
+    assert_eq!(last["status"], "done", "{last}");
+    let names: Vec<&str> = last["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["file_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["PXL_20240601.MP.jxl", "PXL_20240601.MP.mp4"]);
+    let r = http(addr, "GET", &format!("/api/jobs/{id}/download/2"), &[], b"").await;
+    assert_eq!(r.status, 404);
+    srv.shutdown().await.unwrap();
+}

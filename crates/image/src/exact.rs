@@ -9,11 +9,27 @@ use crate::jxl::{decode_all_u8, decode_all_u16, restore_jpeg, with_hash_box};
 use crate::{Compressed, ImageError, Method, Result};
 
 /// Compress losslessly, verifying the result before returning it.
-pub fn compress_exact(input: &[u8], effort: u8) -> Result<Compressed> {
+///
+/// With `strip_gps`, a JPEG's location is removed before recompression, so the
+/// output restores to the original minus its GPS tags (and is verified against
+/// exactly that); other formats lose the location from their metadata only.
+pub fn compress_exact(input: &[u8], effort: u8, strip_gps: bool) -> Result<Compressed> {
     match MediaKind::detect(input) {
+        MediaKind::Jpeg if strip_gps => {
+            let mut stripped = input.to_vec();
+            if !crate::meta::strip_jpeg_gps(&mut stripped)? {
+                return jpeg_recompress(input);
+            }
+            let mut c = jpeg_recompress(&stripped)?;
+            c.notes.push(
+                "location removed: restoring gives back the original JPEG without its GPS tags"
+                    .into(),
+            );
+            Ok(c)
+        }
         MediaKind::Jpeg => jpeg_recompress(input),
-        MediaKind::Png | MediaKind::Tiff | MediaKind::Bmp => lossless(input, effort),
-        MediaKind::Webp { .. } if webp_is_lossless(input) => lossless(input, effort),
+        MediaKind::Png | MediaKind::Tiff | MediaKind::Bmp => lossless(input, effort, strip_gps),
+        MediaKind::Webp { .. } if webp_is_lossless(input) => lossless(input, effort, strip_gps),
         MediaKind::Webp { .. } => Err(ImageError::Unsupported(
             "lossy WebP has no bit-exact recompression; left untouched".into(),
         )),
@@ -49,6 +65,7 @@ fn jpeg_recompress(input: &[u8]) -> Result<Compressed> {
         data: jxl,
         method: Method::JpegRecompress,
         verification,
+        notes: Vec::new(),
     })
 }
 
@@ -59,8 +76,12 @@ fn jpeg_orientation(input: &[u8]) -> Option<u16> {
     crate::exif::orientation(&exif)
 }
 
-fn lossless(input: &[u8], effort: u8) -> Result<Compressed> {
-    let px = decode(input, false)?;
+fn lossless(input: &[u8], effort: u8, strip_gps: bool) -> Result<Compressed> {
+    let mut px = decode(input, false)?;
+    let mut notes = Vec::new();
+    if strip_gps && crate::meta::strip_pixels_gps(&mut px)? {
+        notes.push("location removed".into());
+    }
     if px.orientation != 1 {
         return Err(ImageError::Unsupported(format!(
             "EXIF orientation {} can't be carried into lossless JPEG XL yet; original kept",
@@ -73,6 +94,7 @@ fn lossless(input: &[u8], effort: u8) -> Result<Compressed> {
         data,
         method: Method::Lossless,
         verification,
+        notes,
     })
 }
 

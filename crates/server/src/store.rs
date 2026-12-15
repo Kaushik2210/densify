@@ -44,6 +44,14 @@ pub struct JobRow {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub expires_at: Option<i64>,
+    /// `video`, `heic`, `motion_photo` or `live_photo`.
+    pub kind: String,
+    /// JSON: [`crate::hub::JobOptions`].
+    pub options: String,
+    /// The name of a Live Photo's video upload.
+    pub pair_name: Option<String>,
+    /// JSON: `Vec<crate::hub::ExtraOutput>`.
+    pub extra_outputs: String,
 }
 
 /// How a job ended.
@@ -56,6 +64,8 @@ pub struct Finish<'a> {
     pub message: Option<String>,
     pub finished_at: i64,
     pub expires_at: i64,
+    /// JSON: `Vec<crate::hub::ExtraOutput>`.
+    pub extra_outputs: String,
 }
 
 impl Store {
@@ -122,7 +132,8 @@ impl Store {
     pub async fn insert_job(&self, j: &JobRow) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO jobs (id, status, mode, vmaf_target, min_gain, name, input_size, \
-             duration, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             duration, notes, created_at, kind, options, pair_name) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&j.id)
         .bind(&j.status)
@@ -134,6 +145,9 @@ impl Store {
         .bind(j.duration)
         .bind(&j.notes)
         .bind(j.created_at)
+        .bind(&j.kind)
+        .bind(&j.options)
+        .bind(&j.pair_name)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -163,7 +177,7 @@ impl Store {
     pub async fn finish(&self, id: Uuid, f: &Finish<'_>) -> sqlx::Result<bool> {
         let r = sqlx::query(
             "UPDATE jobs SET status = ?, output_size = ?, output_ext = ?, verification = ?, \
-             notes = ?, message = ?, finished_at = ?, expires_at = ? \
+             notes = ?, message = ?, finished_at = ?, expires_at = ?, extra_outputs = ? \
              WHERE id = ? AND status = 'running'",
         )
         .bind(f.status)
@@ -174,6 +188,7 @@ impl Store {
         .bind(&f.message)
         .bind(f.finished_at)
         .bind(f.expires_at)
+        .bind(&f.extra_outputs)
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
@@ -280,6 +295,10 @@ mod tests {
             started_at: None,
             finished_at: None,
             expires_at: None,
+            kind: "video".into(),
+            options: "{}".into(),
+            pair_name: None,
+            extra_outputs: "[]".into(),
         }
     }
 
@@ -293,6 +312,7 @@ mod tests {
             message: None,
             finished_at: 5,
             expires_at,
+            extra_outputs: "[]".into(),
         }
     }
 

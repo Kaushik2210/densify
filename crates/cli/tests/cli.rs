@@ -130,7 +130,10 @@ fn video_and_photo_side_by_side_get_distinct_outputs_with_original_times() {
         .iter()
         .map(|e| e["status"]["output"].as_str().unwrap())
         .collect();
-    assert_ne!(
+    // A photo and a video never share an output name, so both keep theirs
+    // (as a phone's pairs need).
+    assert_ne!(outputs[0], outputs[1]);
+    assert_eq!(
         Path::new(outputs[0]).file_stem(),
         Path::new(outputs[1]).file_stem(),
         "{outputs:?}"
@@ -152,15 +155,184 @@ fn video_and_photo_side_by_side_get_distinct_outputs_with_original_times() {
     );
 }
 
+fn manifest(out: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(out.join("densify-manifest.json")).unwrap()).unwrap()
+}
+
+fn entry<'a>(m: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    m["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["layout"]
+                .as_str()
+                .unwrap()
+                .replace('\\', "/")
+                .ends_with(name)
+        })
+        .unwrap_or_else(|| panic!("no entry for {name} in {:#}", m["entries"]))
+}
+
+fn output(out: &Path, e: &serde_json::Value) -> Vec<u8> {
+    std::fs::read(out.join(e["status"]["output"].as_str().unwrap())).unwrap()
+}
+
+const LIVE_ID: &str = "8F0D4E2A-63B1-4C55-9E8E-0D3C8B7F11A2";
+
+/// A phone's camera folder: a Live Photo pair, a Motion Photo, and a HEIC,
+/// all with locations. Returns the folder.
+fn camera_roll(tools: &densify_video::Tools, root: &Path) -> std::path::PathBuf {
+    use densify_phone::testkit;
+    let dcim = root.join("DCIM");
+    std::fs::create_dir(&dcim).unwrap();
+    let scratch = root.join("make");
+    std::fs::create_dir(&scratch).unwrap();
+    std::fs::write(
+        dcim.join("IMG_0001.JPG"),
+        testkit::live_still_jpeg(Some(LIVE_ID), true),
+    )
+    .unwrap();
+    let mov = testkit::live_mov(tools, &scratch, "IMG_0001.MOV", Some(LIVE_ID), true);
+    std::fs::rename(mov, dcim.join("IMG_0001.MOV")).unwrap();
+    let clip = testkit::phone_clip(tools, &scratch, 2);
+    std::fs::write(
+        dcim.join("PXL_20240601.MP.jpg"),
+        testkit::google_motion_photo(&clip, true),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    dcim
+}
+
+fn encoder() -> Option<densify_video::Tools> {
+    let t = densify_video::Tools::detect().ok()?;
+    t.require(densify_core::Mode::Visual).ok().map(|()| t)
+}
+
+fn hashes(dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| {
+            let h = densify_core::verify::hash_bytes(&std::fs::read(&p).unwrap());
+            (p, h)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 #[test]
-fn strip_gps_refuses_to_start_rather_than_keep_locations() {
+fn phone_folder_keeps_pairs_and_motion_photos_whole_and_strips_locations() {
+    let Some(tools) = encoder() else {
+        eprintln!("skipping: no ffmpeg with SVT-AV1 and VMAF");
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
-    let input_dir = dir.path().join("photos");
-    std::fs::create_dir(&input_dir).unwrap();
-    std::fs::write(input_dir.join("a.jpg"), JPEG).unwrap();
+    let dcim = camera_roll(&tools, dir.path());
+    let before = hashes(&dcim);
     let out = dir.path().join("out");
-    let r = densify(&["compress", s(&input_dir), "--out", s(&out), "--strip-gps"]);
-    assert!(!r.status.success());
-    assert!(String::from_utf8_lossy(&r.stderr).contains("--strip-gps isn't implemented yet"));
-    assert!(!out.exists(), "nothing should be written");
+    let r = densify(&[
+        "compress",
+        s(&dcim),
+        "--out",
+        s(&out),
+        "--strip-gps",
+        "--preset",
+        "12",
+    ]);
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(r.status.success(), "{log}");
+    assert!(log.contains("1 Live Photo"), "{log}");
+    assert_eq!(hashes(&dcim), before, "inputs must not change");
+
+    let m = manifest(&out);
+    let still = entry(&m, "IMG_0001.JPG");
+    let video = entry(&m, "IMG_0001.MOV");
+    assert_eq!(
+        (still["category"].as_str(), video["category"].as_str()),
+        (Some("live_photo"), Some("live_photo"))
+    );
+    assert_eq!(still["partner"], video["id"]);
+    assert_eq!(still["status"]["state"], "done", "{log}");
+    assert_eq!(video["status"]["state"], "done", "{log}");
+    let (s_out, v_out) = (output(&out, still), output(&out, video));
+    assert_eq!(
+        densify_phone::live::still_identifier(&s_out).as_deref(),
+        Some(LIVE_ID)
+    );
+    assert_eq!(
+        densify_phone::live::video_identifier(&v_out).as_deref(),
+        Some(LIVE_ID)
+    );
+    assert_eq!(densify_phone::quicktime::location(&v_out).unwrap(), None);
+
+    let motion = entry(&m, "PXL_20240601.MP.jpg");
+    assert_eq!(motion["category"], "motion_photo");
+    assert_eq!(motion["status"]["state"], "done", "{log}");
+    let rebuilt = output(&out, motion);
+    assert!(densify_phone::motion::is_motion_photo(&rebuilt));
+    densify_phone::motion::MotionPhoto::parse(&rebuilt).unwrap();
+    assert!(
+        !densify_image::jpeg::has_gps(&rebuilt),
+        "location left in the rebuilt photo"
+    );
+    assert!(
+        !out.join(".densify-work").exists(),
+        "scratch space left behind"
+    );
+}
+
+#[test]
+fn live_photos_can_be_kept_and_motion_photos_split() {
+    let Some(tools) = encoder() else {
+        eprintln!("skipping: no ffmpeg with SVT-AV1 and VMAF");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dcim = camera_roll(&tools, dir.path());
+    let out = dir.path().join("out");
+    let r = densify(&[
+        "compress",
+        s(&dcim),
+        "--out",
+        s(&out),
+        "--preset",
+        "12",
+        "--live-photo",
+        "keep",
+        "--motion-photo",
+        "split",
+    ]);
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(r.status.success(), "{log}");
+    let m = manifest(&out);
+    for name in ["IMG_0001.JPG", "IMG_0001.MOV"] {
+        let e = entry(&m, name);
+        assert_eq!(e["status"]["state"], "skipped", "{log}");
+        assert!(
+            e["status"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("--live-photo keep")
+        );
+    }
+    let motion = entry(&m, "PXL_20240601.MP.jpg");
+    assert_eq!(motion["status"]["state"], "done", "{log}");
+    let still = motion["status"]["output"].as_str().unwrap();
+    let extra = motion["status"]["extra_outputs"][0].as_str().unwrap();
+    assert!(
+        still.ends_with(".jxl") && extra.ends_with(".mp4"),
+        "{still} {extra}"
+    );
+    assert!(out.join(still).exists() && out.join(extra).exists());
 }

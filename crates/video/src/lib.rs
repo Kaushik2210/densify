@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use densify_core::verify::{Decision, decide, no_gain_reason};
 use densify_core::{Mode, Verification, human_bytes};
 
+pub use check::is_location_tag;
 pub use container::Container;
 pub use error::{Result, VideoError};
 pub use probe::{Probe, probe};
@@ -136,12 +137,50 @@ pub struct Plan {
     /// (minus any that can't be carried) for a re-encode.
     copied: Vec<u32>,
     notes: Vec<String>,
+    options: PlanOptions,
+}
+
+/// What a Dolby Vision base layer is compatible with, by its id.
+fn dv_base_layer(compat: u32) -> Option<&'static str> {
+    match compat {
+        1 => Some("HDR10"),
+        2 => Some("SDR"),
+        4 => Some("HLG"),
+        _ => None,
+    }
 }
 
 /// Why a video can't be re-encoded to AV1 without losing something, if it can't.
-fn av1_blocker(v: &Video) -> Option<String> {
+fn av1_blocker(v: &Video, options: &PlanOptions) -> Option<String> {
     if v.dolby_vision {
-        return Some("Dolby Vision: re-encoding would drop its dynamic HDR metadata".into());
+        let base = v
+            .dolby_vision_config
+            .and_then(|(p, c)| (p == 8).then(|| dv_base_layer(c)).flatten());
+        let profile = v
+            .dolby_vision_config
+            .map_or(String::new(), |(p, c)| format!(" (profile {p}.{c})"));
+        if !options.dolby_vision_base_layer {
+            return Some(match base {
+                Some(b) => format!(
+                    "Dolby Vision{profile}: re-encoding would drop its dynamic HDR metadata \
+                     (--dolby-vision base-layer keeps its {b} picture as AV1 instead)"
+                ),
+                None => format!(
+                    "Dolby Vision{profile}: re-encoding would drop its dynamic HDR metadata"
+                ),
+            });
+        }
+        if base.is_none() {
+            return Some(match v.dolby_vision_config {
+                Some((5, _)) => "Dolby Vision profile 5 has no standard base layer: its colours \
+                                 only look right with Dolby Vision processing"
+                    .into(),
+                Some((p, c)) => {
+                    format!("Dolby Vision profile {p}.{c} has no base layer densify can keep")
+                }
+                None => "Dolby Vision of an unknown profile".into(),
+            });
+        }
     }
     if v.codec == "av1" {
         return Some("already AV1".into());
@@ -167,10 +206,32 @@ fn av1_blocker(v: &Video) -> Option<String> {
     None
 }
 
+/// Choices beyond the mode that change what a plan does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Re-encode Dolby Vision video (profiles 8.x) from its HDR10/HLG/SDR
+    /// compatible base layer, dropping the Dolby Vision metadata. Off: Dolby
+    /// Vision video is skipped.
+    pub dolby_vision_base_layer: bool,
+    /// Remove location metadata from the output.
+    pub strip_location: bool,
+}
+
 /// Probe `input` and decide what to do with it in `mode`. `work` is a scratch
 /// directory the caller owns; keep it between attempts at the same file so an
 /// interrupted encode can resume.
 pub fn plan(tools: &Tools, input: &Path, mode: Mode, work: &Path) -> Result<Planned> {
+    plan_with(tools, input, mode, work, &PlanOptions::default())
+}
+
+/// [`plan`] with [`PlanOptions`].
+pub fn plan_with(
+    tools: &Tools,
+    input: &Path,
+    mode: Mode,
+    work: &Path,
+    options: &PlanOptions,
+) -> Result<Planned> {
     tools.require(mode)?;
     let probe = probe::probe(tools, input)?;
     let input_size = std::fs::metadata(input)?.len();
@@ -180,7 +241,30 @@ pub fn plan(tools: &Tools, input: &Path, mode: Mode, work: &Path) -> Result<Plan
             probe.format
         )));
     };
-    let ready = |container, copied, notes| {
+    // Telemetry tracks (GoPro, Google camera motion) carry GPS fixes.
+    let telemetry: Vec<u32> = probe
+        .streams
+        .iter()
+        .filter(|s| options.strip_location && matches!(s.tag.as_str(), "gpmd" | "camm"))
+        .map(|s| s.index)
+        .collect();
+    let mut base_notes = Vec::new();
+    if mode == Mode::Visual
+        && let Some(v) = probe.video.as_ref().filter(|v| v.dolby_vision)
+        && let Some(b) = v.dolby_vision_config.and_then(|(_, c)| dv_base_layer(c))
+    {
+        base_notes.push(format!(
+            "Dolby Vision left out: re-encoded from its {b} base layer"
+        ));
+    }
+    if !telemetry.is_empty() {
+        base_notes.push(format!(
+            "left out {} telemetry track{} holding GPS",
+            telemetry.len(),
+            if telemetry.len() == 1 { "" } else { "s" }
+        ));
+    }
+    let ready = |container, copied, notes: Vec<String>| {
         Planned::Ready(Box::new(Plan {
             mode,
             input: input.to_path_buf(),
@@ -188,10 +272,16 @@ pub fn plan(tools: &Tools, input: &Path, mode: Mode, work: &Path) -> Result<Plan
             probe: probe.clone(),
             container,
             copied,
-            notes,
+            notes: [base_notes.clone(), notes].concat(),
+            options: options.clone(),
         }))
     };
-    let all: Vec<u32> = probe.streams.iter().map(|s| s.index).collect();
+    let all: Vec<u32> = probe
+        .streams
+        .iter()
+        .map(|s| s.index)
+        .filter(|i| !telemetry.contains(i))
+        .collect();
 
     if mode == Mode::Exact {
         return Ok(if own.accepts(tools, input, &all, work) {
@@ -207,7 +297,7 @@ pub fn plan(tools: &Tools, input: &Path, mode: Mode, work: &Path) -> Result<Plan
     let Some(video) = &probe.video else {
         return Ok(Planned::Skip("no video stream".into()));
     };
-    if let Some(reason) = av1_blocker(video) {
+    if let Some(reason) = av1_blocker(video, options) {
         return Ok(Planned::Skip(reason));
     }
     if probe.duration <= 0.0 {
@@ -282,6 +372,19 @@ impl Plan {
         result
     }
 
+    /// Output options that blank the input's location tags, when asked to.
+    fn metadata_args(&self) -> Vec<std::ffi::OsString> {
+        if !self.options.strip_location {
+            return Vec::new();
+        }
+        self.probe
+            .tags
+            .keys()
+            .filter(|k| is_location_tag(k))
+            .flat_map(|k| args!["-metadata", format!("{k}=")])
+            .collect()
+    }
+
     /// `NoGain` if `size` isn't a worthwhile saving.
     fn no_gain(&self, what: &str, size: u64, min_gain: f64) -> Option<Outcome> {
         match decide(self.input_size, size, min_gain) {
@@ -303,9 +406,16 @@ impl Plan {
         out_copied: Vec<u32>,
     ) -> Result<()> {
         let fail = |why: String| Err(VideoError::Verification(why));
-        let lost = lost_tags(&self.probe, out);
+        let strip = self.options.strip_location;
+        let lost: Vec<String> = lost_tags(&self.probe, out)
+            .into_iter()
+            .filter(|k| !(strip && is_location_tag(k)))
+            .collect();
         if !lost.is_empty() {
             return fail(format!("metadata lost: {}", lost.join(", ")));
+        }
+        if strip && let Some(k) = out.tags.keys().find(|k| is_location_tag(k)) {
+            return fail(format!("the output still holds a location ({k})"));
         }
         if !same_duration(&self.probe, out) {
             return fail(format!(
@@ -342,16 +452,11 @@ impl Plan {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Outcome> {
         progress(Progress::Stage("remuxing".into()));
-        let mut a = args![
-            "-i",
-            &self.input,
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-copy_unknown"
-        ];
+        let mut a = args!["-i", &self.input];
+        a.extend(maps(0, &self.copied));
+        a.extend(args!["-c", "copy", "-copy_unknown"]);
         a.extend(self.container.output_args(0));
+        a.extend(self.metadata_args());
         a.push(output.into());
         let duration = self.probe.duration.max(0.001);
         ffmpeg(tools, &a, None, &opts.cancel, &mut |t, _| {
@@ -365,10 +470,10 @@ impl Plan {
             "checking every stream is bit-identical".into(),
         ));
         let out = probe::probe(tools, output)?;
-        if out.streams.len() != self.probe.streams.len() {
+        if out.streams.len() != self.copied.len() {
             return Err(VideoError::Verification(format!(
                 "{} streams went in, {} came out",
-                self.probe.streams.len(),
+                self.copied.len(),
                 out.streams.len()
             )));
         }
@@ -676,6 +781,7 @@ impl Plan {
         a.extend(maps(1, &self.copied));
         a.extend(args!["-c", "copy", "-copy_unknown"]);
         a.extend(self.container.output_args(1));
+        a.extend(self.metadata_args());
         a.push(output.into());
         ffmpeg(tools, &a, None, cancel, &mut |t, _| {
             progress(Progress::Fraction((t / duration.max(0.001)).min(1.0)));
@@ -695,6 +801,11 @@ impl Plan {
             .video
             .as_ref()
             .ok_or_else(|| VideoError::Verification("the output has no video stream".into()))?;
+        if out_video.dolby_vision {
+            return Err(VideoError::Verification(
+                "the output still carries Dolby Vision metadata".into(),
+            ));
+        }
         let out_frames = frame_times(tools, output, out_video.index, out.start)?
             .ok_or_else(|| VideoError::Verification("output frames lack timestamps".into()))?;
         if out_frames.len() != frames.len() {
@@ -761,6 +872,7 @@ mod tests {
             color: Color::default(),
             interlaced: false,
             dolby_vision: false,
+            dolby_vision_config: None,
             mastering_display: None,
             content_light: None,
         }
@@ -768,8 +880,37 @@ mod tests {
 
     #[test]
     fn ordinary_phone_video_can_be_reencoded() {
-        assert_eq!(av1_blocker(&video("hevc", "yuv420p10le")), None);
-        assert_eq!(av1_blocker(&video("h264", "yuvj420p")), None);
+        let o = PlanOptions::default();
+        assert_eq!(av1_blocker(&video("hevc", "yuv420p10le"), &o), None);
+        assert_eq!(av1_blocker(&video("h264", "yuvj420p"), &o), None);
+    }
+
+    #[test]
+    fn dolby_vision_converts_only_when_asked_and_only_with_a_base_layer() {
+        let dv = |config| Video {
+            dolby_vision: true,
+            dolby_vision_config: config,
+            ..video("hevc", "yuv420p10le")
+        };
+        let off = PlanOptions::default();
+        let on = PlanOptions {
+            dolby_vision_base_layer: true,
+            ..PlanOptions::default()
+        };
+        let skip = av1_blocker(&dv(Some((8, 1))), &off).unwrap();
+        assert!(
+            skip.contains("--dolby-vision base-layer") && skip.contains("HDR10"),
+            "{skip}"
+        );
+        assert_eq!(av1_blocker(&dv(Some((8, 1))), &on), None);
+        assert_eq!(av1_blocker(&dv(Some((8, 4))), &on), None);
+        assert!(
+            av1_blocker(&dv(Some((5, 0))), &on)
+                .unwrap()
+                .contains("profile 5")
+        );
+        assert!(av1_blocker(&dv(Some((7, 6))), &on).is_some());
+        assert!(av1_blocker(&dv(None), &on).is_some());
     }
 
     #[test]
@@ -785,7 +926,12 @@ mod tests {
             video("prores", "yuv422p10le"),
             video("hevc", "yuv420p12le"),
         ] {
-            assert!(av1_blocker(&v).is_some(), "{} {}", v.codec, v.pix_fmt);
+            assert!(
+                av1_blocker(&v, &PlanOptions::default()).is_some(),
+                "{} {}",
+                v.codec,
+                v.pix_fmt
+            );
         }
     }
 }

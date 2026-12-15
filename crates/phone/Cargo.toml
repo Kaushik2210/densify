@@ -6,7 +6,25 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["native"]
+# Decoding and re-encoding through the system ffmpeg. Without it only the
+# parsing (detection, pairing, metadata) is built, which also runs in wasm.
+native = ["dep:densify-video"]
+# Builders for synthetic HEIC files, Live Photo pairs and Motion Photos, for
+# tests here and in other crates.
+testkit = ["native"]
+
 [dependencies]
+densify-core.workspace = true
+densify-image.workspace = true
+densify-video = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+# Its own test builders, for the integration tests.
+densify-phone = { path = ".", features = ["testkit"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

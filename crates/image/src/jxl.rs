@@ -217,6 +217,57 @@ pub fn decode_f32(jxl: &[u8]) -> Result<Decoded<f32>> {
     zen::f32(jxl).or_else(|_| oxide_render(jxl))
 }
 
+/// Decode to f32 samples in a given colour space.
+///
+/// jxl-oxide converts XYB to the requested space itself, but clips colours
+/// outside sRGB on the way to Display P3, so for P3 this asks for unclipped
+/// linear sRGB and does the last step here.
+pub fn decode_f32_in(jxl: &[u8], space: crate::icc::Space) -> Result<Decoded<f32>> {
+    use jxl_oxide::{EnumColourEncoding, RenderingIntent};
+    let mut image = jxl_oxide::JxlImage::builder().read(jxl).map_err(err)?;
+    image.request_color_encoding(match space {
+        crate::icc::Space::Srgb => EnumColourEncoding::srgb(RenderingIntent::Relative),
+        crate::icc::Space::DisplayP3 => EnumColourEncoding::srgb_linear(RenderingIntent::Relative),
+    });
+    let render = image.render_frame(0).map_err(err)?;
+    let mut stream = render.stream();
+    let (width, height, channels) = (stream.width(), stream.height(), stream.channels());
+    let mut samples = vec![0f32; width as usize * height as usize * channels as usize];
+    stream.write_to_buffer(&mut samples);
+    if space == crate::icc::Space::DisplayP3 && channels >= 3 {
+        linear_srgb_to_display_p3(&mut samples, channels as usize);
+    }
+    Ok(Decoded {
+        width,
+        height,
+        channels,
+        samples,
+    })
+}
+
+/// Linear sRGB (any range) to gamma-encoded Display P3, in place.
+fn linear_srgb_to_display_p3(samples: &mut [f32], channels: usize) {
+    const M: [[f32; 3]; 3] = [
+        [0.822_462_1, 0.177_538, 0.0],
+        [0.033_194_2, 0.966_805_8, 0.0],
+        [0.017_082_7, 0.072_397_4, 0.910_519_9],
+    ];
+    let encode = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    for px in samples.chunks_exact_mut(channels) {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        for (out, row) in px.iter_mut().zip(M) {
+            *out = encode(row[0] * r + row[1] * g + row[2] * b);
+        }
+    }
+}
+
 /// Decode to 8-bit RGBA for previews (browsers can't show .jxl natively).
 pub fn decode_jxl_rgba8(jxl: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let d = decode_u8(jxl)?;
@@ -245,27 +296,40 @@ pub fn with_hash_box(mut container: Vec<u8>, hash_hex: &str) -> Vec<u8> {
     container
 }
 
-/// The BLAKE3 recorded by [`with_hash_box`], if any.
-pub fn read_hash_box(jxl: &[u8]) -> Option<String> {
+/// The boxes of a JPEG XL container (type and body); empty for a bare codestream.
+pub fn jxl_boxes(jxl: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    if !jxl.starts_with(b"\0\0\0\x0cJXL ") {
+        return out;
+    }
     let mut pos = 0usize;
     while let Some(head) = jxl.get(pos..pos + 8) {
-        let size = u32::from_be_bytes(head[0..4].try_into().ok()?) as usize;
-        let (body_start, end) = match size {
-            0 => (pos + 8, jxl.len()),
-            1 => {
-                let large = u64::from_be_bytes(jxl.get(pos + 8..pos + 16)?.try_into().ok()?);
-                (pos + 16, pos.checked_add(usize::try_from(large).ok()?)?)
-            }
-            n if n >= 8 => (pos + 8, pos.checked_add(n)?),
-            _ => return None,
+        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let span = match size {
+            0 => Some((pos + 8, jxl.len())),
+            1 => jxl
+                .get(pos + 8..pos + 16)
+                .and_then(|b| usize::try_from(u64::from_be_bytes(b.try_into().ok()?)).ok())
+                .and_then(|large| Some((pos + 16, pos.checked_add(large)?))),
+            n if n >= 8 => pos.checked_add(n).map(|end| (pos + 8, end)),
+            _ => None,
         };
-        if &head[4..8] == HASH_BOX {
-            let body = std::str::from_utf8(jxl.get(body_start..end)?).ok()?;
-            return body.strip_prefix("blake3:").map(str::to_string);
-        }
+        let Some((body, end)) = span.filter(|&(b, e)| b <= e && e <= jxl.len()) else {
+            break;
+        };
+        out.push(([head[4], head[5], head[6], head[7]], &jxl[body..end]));
         pos = end;
     }
-    None
+    out
+}
+
+/// The BLAKE3 recorded by [`with_hash_box`], if any.
+pub fn read_hash_box(jxl: &[u8]) -> Option<String> {
+    let (_, body) = jxl_boxes(jxl).into_iter().find(|(t, _)| t == HASH_BOX)?;
+    std::str::from_utf8(body)
+        .ok()?
+        .strip_prefix("blake3:")
+        .map(str::to_string)
 }
 
 /// A JPEG rebuilt from a recompressed JPEG XL file.

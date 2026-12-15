@@ -51,7 +51,7 @@ export function DropZone({ onFiles, compact }: { onFiles: (f: Picked[]) => void;
       {!compact && (
         <p className="text-sm text-muted">
           JPEG, PNG, TIFF, BMP, WebP. Drop a <span className="font-mono">.jxl</span> made in exact mode to get the
-          original JPEG back. You can also paste images.
+          original JPEG back. Live Photos and Motion Photos are recognised and never split. You can also paste images.
         </p>
       )}
       <input
@@ -59,7 +59,7 @@ export function DropZone({ onFiles, compact }: { onFiles: (f: Picked[]) => void;
         type="file"
         multiple
         hidden
-        accept="image/jpeg,image/png,image/tiff,image/bmp,image/webp,image/jxl,.jxl"
+        accept="image/jpeg,image/png,image/tiff,image/bmp,image/webp,image/jxl,.jxl,image/heic,image/heif,.heic,.heif,video/quicktime,.mov"
         onChange={(e) => {
           if (e.target.files) onFiles(fromFiles(e.target.files));
           e.target.value = "";

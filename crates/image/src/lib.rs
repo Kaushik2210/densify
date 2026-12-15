@@ -12,18 +12,22 @@
 mod decode;
 mod error;
 mod exact;
-mod exif;
-mod icc;
+pub mod exif;
+pub mod icc;
+pub mod jpeg;
 mod jxl;
+mod meta;
 mod score;
 mod visual;
+pub mod xmp;
 
-pub use decode::{Pixels, decode};
+pub use decode::{Pixels, apply_orientation, decode};
 pub use error::{ImageError, Result};
 pub use exact::compress_exact;
-pub use jxl::{RestoredJpeg, decode_jxl_rgba8, restore_jpeg};
+pub use jxl::{RestoredJpeg, decode_jxl_rgba8, jxl_boxes, restore_jpeg};
+pub use meta::{output_has_gps, strip_exif_gps};
 pub use score::ssimulacra2;
-pub use visual::compress_visual;
+pub use visual::{compress_pixels, compress_visual};
 
 use densify_core::Verification;
 use densify_core::manifest::Mode;
@@ -45,6 +49,8 @@ pub struct Compressed {
     pub data: Vec<u8>,
     pub method: Method,
     pub verification: Verification,
+    /// Anything the user should know about this output.
+    pub notes: Vec<String>,
 }
 
 /// Encoder settings.
@@ -55,6 +61,8 @@ pub struct Options {
     pub distance: f32,
     /// JPEG XL encoder effort, 1 (fast) – 9 (slow, smaller).
     pub effort: u8,
+    /// Remove GPS locations (EXIF and XMP) from the output.
+    pub strip_gps: bool,
 }
 
 impl Default for Options {
@@ -63,6 +71,7 @@ impl Default for Options {
             mode: Mode::Visual,
             distance: 1.0,
             effort: 7,
+            strip_gps: false,
         }
     }
 }
@@ -70,8 +79,14 @@ impl Default for Options {
 /// Compress an image in the given mode. The result is verified but not yet
 /// size-checked: callers apply [`densify_core::verify::decide`] against the input.
 pub fn compress(input: &[u8], options: &Options) -> Result<Compressed> {
-    match options.mode {
-        Mode::Exact => compress_exact(input, options.effort),
-        Mode::Visual => compress_visual(input, options.distance, options.effort),
+    let c = match options.mode {
+        Mode::Exact => compress_exact(input, options.effort, options.strip_gps),
+        Mode::Visual => compress_visual(input, options.distance, options.effort, options.strip_gps),
+    }?;
+    if options.strip_gps && output_has_gps(&c.data) {
+        return Err(ImageError::Verification(
+            "the output still holds a GPS location".into(),
+        ));
     }
+    Ok(c)
 }

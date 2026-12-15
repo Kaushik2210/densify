@@ -10,6 +10,8 @@ export interface Settings {
   effort: number;
   /** Minimum fraction saved for an output to be kept, 0–0.99. */
   minGain: number;
+  /** Remove GPS locations from outputs. */
+  stripGps: boolean;
 }
 
 export interface Job {

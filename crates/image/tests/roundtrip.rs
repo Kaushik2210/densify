@@ -72,7 +72,7 @@ fn decoded_dims(jxl: &[u8]) -> (u32, u32) {
 #[test]
 fn exact_jpeg_restores_byte_identical_and_is_smaller() {
     let input = jpeg(320, 240);
-    let out = compress_exact(&input, EFFORT).unwrap();
+    let out = compress_exact(&input, EFFORT, false).unwrap();
     assert_eq!(out.method, Method::JpegRecompress);
     assert!(matches!(out.verification, Verification::BitExact { .. }));
     assert!(
@@ -129,7 +129,7 @@ fn exact_lossless_formats_are_pixel_identical() {
         ),
     ];
     for (name, input) in inputs {
-        let out = compress_exact(&input, EFFORT).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = compress_exact(&input, EFFORT, false).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(out.method, Method::Lossless, "{name}");
         assert_eq!(out.verification, Verification::PixelExact, "{name}");
     }
@@ -139,19 +139,19 @@ fn exact_lossless_formats_are_pixel_identical() {
 fn exact_refuses_what_it_cannot_guarantee() {
     let rotated = with_orientation(&jpeg(64, 32), 6);
     assert!(matches!(
-        compress_exact(&rotated, EFFORT),
+        compress_exact(&rotated, EFFORT, false),
         Err(ImageError::Unsupported(_))
     ));
 
     let mut lossy_webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
     lossy_webp.extend_from_slice(&[0; 16]);
     assert!(matches!(
-        compress_exact(&lossy_webp, EFFORT),
+        compress_exact(&lossy_webp, EFFORT, false),
         Err(ImageError::Unsupported(_))
     ));
 
     assert!(matches!(
-        compress_exact(b"not an image", EFFORT),
+        compress_exact(b"not an image", EFFORT, false),
         Err(ImageError::Unsupported(_))
     ));
 }
@@ -160,8 +160,8 @@ fn exact_refuses_what_it_cannot_guarantee() {
 fn visual_photo_scores_well_and_distance_trades_size() {
     let (w, h) = (256, 192);
     let input = png(&photo_rgb(w, h), w, h, ExtendedColorType::Rgb8);
-    let fine = compress_visual(&input, 0.5, EFFORT).unwrap();
-    let coarse = compress_visual(&input, 3.0, EFFORT).unwrap();
+    let fine = compress_visual(&input, 0.5, EFFORT, false).unwrap();
+    let coarse = compress_visual(&input, 3.0, EFFORT, false).unwrap();
     assert!(
         matches!(fine.method, Method::Lossy { .. }),
         "{:?}",
@@ -178,15 +178,15 @@ fn visual_photo_scores_well_and_distance_trades_size() {
 #[test]
 fn visual_jpeg_takes_the_smaller_of_lossy_and_recompressed() {
     let input = jpeg(256, 192);
-    let lossy_only_floor = compress_visual(&input, 3.0, EFFORT).unwrap();
-    let recompressed = compress_exact(&input, EFFORT).unwrap();
+    let lossy_only_floor = compress_visual(&input, 3.0, EFFORT, false).unwrap();
+    let recompressed = compress_exact(&input, EFFORT, false).unwrap();
     assert!(lossy_only_floor.data.len() <= recompressed.data.len());
 }
 
 #[test]
 fn visual_rotates_pixels_upright_for_exif_orientation() {
     let input = with_orientation(&jpeg(64, 32), 6); // 90° clockwise
-    let out = compress_visual(&input, 1.0, EFFORT).unwrap();
+    let out = compress_visual(&input, 1.0, EFFORT, false).unwrap();
     assert!(matches!(out.method, Method::Lossy { .. }));
     assert_eq!(decoded_dims(&out.data), (32, 64));
 }
@@ -204,11 +204,17 @@ fn visual_prefers_lossless_for_graphics_and_tiny_images() {
             }
         })
         .collect();
-    let out = compress_visual(&png(&flat, w, h, ExtendedColorType::Rgb8), 1.0, EFFORT).unwrap();
+    let out = compress_visual(
+        &png(&flat, w, h, ExtendedColorType::Rgb8),
+        1.0,
+        EFFORT,
+        false,
+    )
+    .unwrap();
     assert_eq!(out.method, Method::Lossless);
 
     let tiny = png(&photo_rgb(4, 4), 4, 4, ExtendedColorType::Rgb8);
-    let out = compress_visual(&tiny, 1.0, EFFORT).unwrap();
+    let out = compress_visual(&tiny, 1.0, EFFORT, false).unwrap();
     assert_eq!(out.verification, Verification::PixelExact);
 }
 
@@ -216,7 +222,7 @@ fn visual_prefers_lossless_for_graphics_and_tiny_images() {
 fn restore_rejects_jxl_not_made_from_jpeg() {
     let (w, h) = (32, 32);
     let input = png(&photo_rgb(w, h), w, h, ExtendedColorType::Rgb8);
-    let out = compress_exact(&input, EFFORT).unwrap();
+    let out = compress_exact(&input, EFFORT, false).unwrap();
     assert!(matches!(
         restore_jpeg(&out.data),
         Err(ImageError::Unsupported(_))
@@ -251,7 +257,7 @@ fn icc_profile(desc: &str) -> Vec<u8> {
 }
 
 #[test]
-fn visual_never_goes_lossy_on_wide_gamut_profiles() {
+fn visual_never_goes_lossy_on_profiles_it_cannot_identify() {
     let (w, h) = (128, 96);
     let rgb = photo_rgb(w, h);
     let input = encode(|b| {
@@ -260,7 +266,7 @@ fn visual_never_goes_lossy_on_wide_gamut_profiles() {
         enc.write_image(&rgb, w, h, ExtendedColorType::Rgb8)
             .unwrap();
     });
-    match compress_visual(&input, 1.0, EFFORT) {
+    match compress_visual(&input, 1.0, EFFORT, false) {
         Ok(out) => assert_eq!(out.method, Method::Lossless),
         Err(e) => assert!(
             matches!(e, ImageError::Unsupported(_) | ImageError::Encode(_)),
@@ -272,7 +278,7 @@ fn visual_never_goes_lossy_on_wide_gamut_profiles() {
 #[test]
 fn visual_output_keeps_exif() {
     let input = with_orientation(&jpeg(96, 64), 1);
-    let out = compress_visual(&input, 2.0, EFFORT).unwrap();
+    let out = compress_visual(&input, 2.0, EFFORT, false).unwrap();
     assert!(
         out.data.windows(4).any(|w| w == b"Exif"),
         "no Exif box in {:?} output",
@@ -289,7 +295,7 @@ fn exact_jpeg_with_comment_segment_restores_byte_identical() {
         input.windows(2).any(|w| w == [0xFF, 0xFE]),
         "fixture lost its COM segment"
     );
-    let out = compress_exact(input, EFFORT).unwrap();
+    let out = compress_exact(input, EFFORT, false).unwrap();
     assert_eq!(restore_jpeg(&out.data).unwrap().bytes, input);
 }
 
@@ -304,7 +310,7 @@ fn exact_multi_group_jpeg_with_comment_round_trips() {
     input.extend_from_slice(&((comment.len() + 2) as u16).to_be_bytes());
     input.extend_from_slice(comment);
     input.extend_from_slice(&plain[2..]);
-    let out = compress_exact(&input, EFFORT).unwrap();
+    let out = compress_exact(&input, EFFORT, false).unwrap();
     assert_eq!(restore_jpeg(&out.data).unwrap().bytes, input);
 }
 
@@ -314,7 +320,8 @@ fn exact_lossless_spanning_many_groups() {
     let (w, h) = (600, 300); // > 256 px in both directions: several groups
     let input = png(&photo_rgb(w, h), w, h, ExtendedColorType::Rgb8);
     for effort in [3, 7] {
-        let out = compress_exact(&input, effort).unwrap_or_else(|e| panic!("effort {effort}: {e}"));
+        let out = compress_exact(&input, effort, false)
+            .unwrap_or_else(|e| panic!("effort {effort}: {e}"));
         assert_eq!(out.verification, Verification::PixelExact);
     }
 }
@@ -322,7 +329,7 @@ fn exact_lossless_spanning_many_groups() {
 #[test]
 fn restore_refuses_when_recorded_hash_does_not_match() {
     let input = jpeg(64, 48);
-    let mut out = compress_exact(&input, EFFORT).unwrap().data;
+    let mut out = compress_exact(&input, EFFORT, false).unwrap().data;
     let at = out
         .windows(7)
         .position(|w| w == b"blake3:")

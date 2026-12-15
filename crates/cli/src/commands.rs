@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use densify_core::manifest::{EntryStatus, JobSettings, MANIFEST_FILE, Manifest, Mode, Summary};
 use densify_core::verify::{Decision, decide, no_gain_reason};
 use densify_core::{Category, Entry, MediaKind, human_bytes, paths};
+
+use crate::phone;
 use densify_video::{Outcome, Planned, Progress as VideoProgress, Tools};
 use rayon::prelude::*;
 
@@ -16,7 +18,7 @@ use crate::ticker::Ticker;
 use crate::walk;
 
 /// Scratch space for video work (samples, logs), inside the output folder.
-const WORK_DIR: &str = ".densify-work";
+pub(crate) const WORK_DIR: &str = ".densify-work";
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
@@ -29,12 +31,6 @@ pub fn run(cli: Cli) -> Result<()> {
 }
 
 fn compress(args: CompressArgs) -> Result<()> {
-    if args.settings.strip_gps {
-        bail!(
-            "--strip-gps isn't implemented yet, so densify stopped before doing anything \
-             rather than keep locations you asked to remove. It arrives with phone media support."
-        );
-    }
     if args.out.join(MANIFEST_FILE).exists() {
         bail!(
             "{} already holds a densify job; use `densify resume {}` to continue it, \
@@ -57,11 +53,17 @@ fn compress(args: CompressArgs) -> Result<()> {
             .add_input(&f.path, f.layout.clone())
             .with_context(|| format!("cannot read {}", f.path.display()))?;
     }
+    let pairs = phone::classify(&mut manifest);
     manifest.save(&args.out)?;
     eprintln!(
-        "job {} · {}",
+        "job {} · {}{}",
         manifest.job_id,
-        plural(manifest.entries.len(), "file")
+        plural(manifest.entries.len(), "file"),
+        if pairs > 0 {
+            format!(" · {}", plural(pairs, "Live Photo"))
+        } else {
+            String::new()
+        }
     );
     process(&mut manifest, &args.out)
 }
@@ -78,18 +80,25 @@ fn resume(args: OutDirArgs) -> Result<()> {
     process(&mut manifest, &args.out)
 }
 
-/// Process every pending entry: images on `settings.jobs` workers, then videos one
-/// at a time (the encoder already uses every core). The manifest is saved at most
-/// once a second and after each video, so an interruption loses little; entries
-/// in flight stay pending and are redone by `resume`.
+/// Process every pending entry: photos (and HEIC) on `settings.jobs` workers,
+/// then what needs the video encoder one at a time (it already uses every
+/// core): videos, Motion Photos and Live Photo pairs. The manifest is saved at
+/// most once a second and after each encoder entry, so an interruption loses
+/// little; entries in flight stay pending and are redone by `resume`.
 fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
     let pending = manifest.pending();
     let inputs: Vec<PathBuf> = manifest.entries.iter().map(|e| e.input.clone()).collect();
     let settings = manifest.settings.clone();
-    let (videos, entries): (Vec<Entry>, Vec<Entry>) = pending
+    let (serial, entries): (Vec<Entry>, Vec<Entry>) = pending
         .iter()
         .map(|&id| manifest.entries[id].clone())
-        .partition(|e| e.category == Category::Video);
+        .partition(|e| needs_encoder(e.category));
+    // HEIC decodes through ffmpeg; the encoder itself isn't needed for it.
+    let decoder = entries
+        .iter()
+        .any(|e| e.category == Category::Heic)
+        .then(Tools::detect)
+        .and_then(Result::ok);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(settings.jobs)
@@ -99,13 +108,13 @@ fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
         manifest,
         last_save: Instant::now(),
         waiting: 0,
-        videos_waiting: None,
+        serial_waiting: None,
         error: None,
     });
 
     pool.install(|| {
         entries.par_iter().for_each(|entry| {
-            let status = process_entry(entry, &settings, out, &inputs);
+            let status = process_entry(entry, &settings, out, &inputs, decoder.as_ref());
             let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
             match status {
                 Some(status) => {
@@ -126,8 +135,8 @@ fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
     });
 
     let mut p = shared.into_inner().unwrap_or_else(|e| e.into_inner());
-    if !videos.is_empty() {
-        process_videos(&mut p, &videos, &settings, out, &inputs);
+    if !serial.is_empty() {
+        process_serial(&mut p, &serial, &settings, out, &inputs);
     }
     p.manifest.save(out)?;
     if let Some(e) = p.error {
@@ -136,35 +145,61 @@ fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
     print_summary(&p.manifest.summary());
     if p.waiting > 0 {
         eprintln!(
-            "{} file(s) need a codec this build does not have yet; they stay pending, \
-             and `densify resume {}` will pick them up once it does.",
-            p.waiting,
+            "{} need ffmpeg to decode, which wasn't found; they stay pending, and \
+             `densify resume {}` will pick them up once it is on PATH.",
+            plural(p.waiting, "HEIC file"),
             out.display()
         );
     }
-    if let Some((n, why)) = p.videos_waiting {
+    if let Some((n, why)) = p.serial_waiting {
         eprintln!(
             "{} can't be processed: {why}. They stay pending, and `densify resume {}` \
              will pick them up.",
-            plural(n, "video"),
+            plural(n, "file"),
             out.display()
         );
     }
     Ok(())
 }
 
+/// Whether an entry goes through the video encoder.
+fn needs_encoder(c: Category) -> bool {
+    matches!(
+        c,
+        Category::Video | Category::DolbyVision | Category::MotionPhoto | Category::LivePhoto
+    )
+}
+
 struct Progress<'a> {
     manifest: &'a mut Manifest,
     last_save: Instant,
+    /// HEIC files left pending because ffmpeg is missing.
     waiting: usize,
-    /// Videos left pending because ffmpeg is missing or lacks something, and why.
-    videos_waiting: Option<(usize, String)>,
+    /// Encoder entries left pending because ffmpeg is missing or lacks
+    /// something, and why.
+    serial_waiting: Option<(usize, String)>,
     error: Option<anyhow::Error>,
 }
 
-fn process_videos(
+impl Progress<'_> {
+    fn record(&mut self, entry: &Entry, status: EntryStatus) {
+        print_status(entry, &status);
+        if let Err(e) = self.manifest.set_status(entry.id, status) {
+            self.error.get_or_insert(e.into());
+        }
+    }
+
+    fn save(&mut self, out: &Path) {
+        if let Err(e) = self.manifest.save(out) {
+            self.error.get_or_insert(e.into());
+        }
+        self.last_save = Instant::now();
+    }
+}
+
+fn process_serial(
     p: &mut Progress,
-    videos: &[Entry],
+    entries: &[Entry],
     settings: &JobSettings,
     out: &Path,
     inputs: &[PathBuf],
@@ -172,20 +207,37 @@ fn process_videos(
     let tools = match Tools::detect().and_then(|t| t.require(settings.mode).map(|()| t)) {
         Ok(t) => t,
         Err(e) => {
-            p.videos_waiting = Some((videos.len(), e.to_string()));
+            p.serial_waiting = Some((entries.len(), e.to_string()));
             return;
         }
     };
-    for entry in videos {
-        let status = compress_video(entry, settings, out, inputs, &tools);
-        print_status(entry, &status);
-        if let Err(e) = p.manifest.set_status(entry.id, status) {
-            p.error.get_or_insert(e.into());
+    let mut handled = std::collections::HashSet::new();
+    for entry in entries {
+        if !handled.insert(entry.id) {
+            continue;
         }
-        if let Err(e) = p.manifest.save(out) {
-            p.error.get_or_insert(e.into());
+        let partner = entry
+            .partner
+            .filter(|_| entry.category == Category::LivePhoto)
+            .map(|id| p.manifest.entries[id].clone());
+        if let Some(partner) = partner {
+            handled.insert(partner.id);
+            let (still, video) = if entry.kind == MediaKind::Mov {
+                (&partner, entry)
+            } else {
+                (entry, &partner)
+            };
+            let (a, b) = phone::live_pair(still, video, settings, out, inputs, &tools);
+            p.record(still, a);
+            p.record(video, b);
+        } else {
+            let status = match entry.category {
+                Category::MotionPhoto => phone::motion_photo(entry, settings, out, inputs, &tools),
+                _ => compress_video(entry, settings, out, inputs, &tools),
+            };
+            p.record(entry, status);
         }
-        p.last_save = Instant::now();
+        p.save(out);
     }
 }
 
@@ -213,7 +265,13 @@ fn compress_video(
         // Anything already there is from an interrupted run of this entry:
         // finished chunks are reused, anything else is overwritten.
         std::fs::create_dir_all(&work)?;
-        let plan = match densify_video::plan(tools, &entry.input, settings.mode, &work)? {
+        let plan = match densify_video::plan_with(
+            tools,
+            &entry.input,
+            settings.mode,
+            &work,
+            &phone::plan_options(settings),
+        )? {
             Planned::Skip(reason) => return Ok(EntryStatus::Skipped { reason }),
             Planned::Ready(plan) => plan,
         };
@@ -237,10 +295,17 @@ fn compress_video(
         Ok(
             match plan.run(tools, &tmp, &work, &opts, &mut |p| ticker.update(p))? {
                 Outcome::Done {
-                    size,
                     verification,
-                    notes,
+                    mut notes,
+                    ..
                 } => {
+                    notes.extend(densify_phone::video::finish(
+                        tools,
+                        &entry.input,
+                        &tmp,
+                        settings.strip_gps,
+                    )?);
+                    let size = std::fs::metadata(&tmp)?.len();
                     set_mtime(&tmp, std::fs::metadata(&entry.input)?.modified()?)?;
                     std::fs::rename(&tmp, &path)
                         .with_context(|| format!("cannot write {}", path.display()))?;
@@ -249,6 +314,7 @@ fn compress_video(
                         output_size: size,
                         verification,
                         notes,
+                        extra_outputs: Vec::new(),
                     }
                 }
                 Outcome::NoGain { reason } => EntryStatus::NoGain { reason },
@@ -274,6 +340,7 @@ fn process_entry(
     settings: &JobSettings,
     out: &Path,
     inputs: &[PathBuf],
+    decoder: Option<&Tools>,
 ) -> Option<EntryStatus> {
     let skip = |reason: &str| {
         Some(EntryStatus::Skipped {
@@ -286,11 +353,16 @@ fn process_entry(
             return skip("already JPEG XL (use `densify restore` for exact-mode files)");
         }
         (Category::Heic, Mode::Exact) => {
-            return skip("HEIC has no bit-exact recompression; already efficient, left untouched");
+            return skip(
+                "already efficient: HEIC has no bit-exact recompression, so it's left untouched",
+            );
+        }
+        (Category::Heic, Mode::Visual) => {
+            return Some(phone::heic(entry, settings, out, inputs, decoder?));
         }
         (Category::Photo, _) => {}
-        // Phone media (Live Photos, Motion Photos) lands in milestone 6.
-        _ => return None,
+        // Encoder entries go through `process_serial`.
+        _ => unreachable!("{:?} is not an image entry", entry.category),
     }
     Some(match compress_image(entry, settings, out, inputs) {
         Ok(status) => status,
@@ -317,6 +389,7 @@ fn compress_image(
     let options = densify_image::Options {
         mode: settings.mode,
         distance: settings.distance,
+        strip_gps: settings.strip_gps,
         ..densify_image::Options::default()
     };
     let compressed = match densify_image::compress(&bytes, &options) {
@@ -340,12 +413,13 @@ fn compress_image(
         output: rel,
         output_size,
         verification: compressed.verification,
-        notes: Vec::new(),
+        notes: compressed.notes,
+        extra_outputs: Vec::new(),
     })
 }
 
 /// Where an output is written before it is verified and renamed into place.
-fn tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn tmp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".densify-tmp");
     PathBuf::from(name)

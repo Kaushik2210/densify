@@ -87,6 +87,16 @@ impl Dirs {
     fn output(&self, id: Uuid, ext: &str) -> PathBuf {
         self.job(id).join(format!("output.{ext}"))
     }
+
+    /// A Live Photo's video, next to its still (`input`).
+    fn pair_input(&self, id: Uuid) -> PathBuf {
+        self.job(id).join("input-video")
+    }
+
+    /// Result `n` (1 and up) after the first.
+    fn extra_output(&self, id: Uuid, n: usize, ext: &str) -> PathBuf {
+        self.job(id).join(format!("output-{n}.{ext}"))
+    }
 }
 
 pub(crate) struct Inner {
@@ -316,6 +326,7 @@ fn router(state: &AppState) -> Result<(Router, Vec<JoinHandle<()>>)> {
         .route("/api/jobs/{id}", get(api::show).delete(api::remove))
         .route("/api/jobs/{id}/events", get(api::events))
         .route("/api/jobs/{id}/download", get(api::download))
+        .route("/api/jobs/{id}/download/{n}", get(api::download_nth))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(uploads);
     if let Some(layer) = general {

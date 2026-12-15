@@ -16,6 +16,7 @@ jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", 
 jxl-oxide = { version = "0.12.6", default-features = false }
 zenjxl-decoder = { version = "0.3.10", default-features = false, features = ["jpeg"] }
 ssimulacra2 = { version = "0.5.1", default-features = false }
+kamadak-exif = "0.6"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 jxl-encoder = { version = "0.3.4", default-features = false, features = ["parallel"] }

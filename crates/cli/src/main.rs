@@ -2,6 +2,7 @@
 
 mod args;
 mod commands;
+mod phone;
 mod ticker;
 mod walk;
 

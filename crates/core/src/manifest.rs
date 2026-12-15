@@ -41,6 +41,31 @@ pub enum LivePhotoPolicy {
     StillOnly,
 }
 
+/// What to do with Motion Photos (a photo with a short video inside).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MotionPhotoPolicy {
+    /// Keep the photo as it is and re-encode the video inside it.
+    #[default]
+    Rebuild,
+    /// Write the photo and the video as two files.
+    Split,
+    /// Leave Motion Photos untouched.
+    Keep,
+}
+
+/// What to do with Dolby Vision video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DolbyVisionPolicy {
+    /// Leave it untouched: re-encoding drops its dynamic metadata.
+    #[default]
+    Skip,
+    /// Re-encode its HDR10, HLG or SDR base layer to AV1 (profile 8 only),
+    /// dropping the Dolby Vision layer.
+    BaseLayer,
+}
+
 /// Settings for a job. Stored in the manifest so `resume` uses the same ones.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobSettings {
@@ -59,6 +84,10 @@ pub struct JobSettings {
     /// SVT-AV1 preset (0 slowest/best – 13 fastest). `None` = densify default.
     pub preset: Option<u8>,
     pub live_photo: LivePhotoPolicy,
+    #[serde(default)]
+    pub motion_photo: MotionPhotoPolicy,
+    #[serde(default)]
+    pub dolby_vision: DolbyVisionPolicy,
 }
 
 impl Default for JobSettings {
@@ -72,6 +101,8 @@ impl Default for JobSettings {
             jobs: 0,
             preset: None,
             live_photo: LivePhotoPolicy::Compress,
+            motion_photo: MotionPhotoPolicy::Rebuild,
+            dolby_vision: DolbyVisionPolicy::Skip,
         }
     }
 }
@@ -101,6 +132,10 @@ pub struct Entry {
     /// BLAKE3 of the input when the job was created; `resume` refuses entries whose
     /// input has changed since.
     pub input_blake3: String,
+    /// The other half of a Live Photo pair: the two are processed as one
+    /// unit, and both succeed or both stay original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner: Option<usize>,
     pub status: EntryStatus,
 }
 
@@ -119,6 +154,10 @@ pub enum EntryStatus {
         /// that could not be carried over.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<String>,
+        /// More files made from this input (a split Motion Photo's video).
+        /// `output_size` counts them too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_outputs: Vec<PathBuf>,
     },
     /// Processed, but the result was not small enough; the original stands.
     NoGain { reason: String },
@@ -204,6 +243,7 @@ impl Manifest {
             category: kind.category(),
             input_size,
             input_blake3,
+            partner: None,
             status: EntryStatus::Pending,
         });
         Ok(&self.entries[id])

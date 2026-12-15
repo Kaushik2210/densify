@@ -48,6 +48,13 @@ pub(crate) fn stream_hashes(tools: &Tools, file: &Path, streams: &[u32]) -> Resu
         .collect())
 }
 
+/// Whether a metadata key holds a location (QuickTime `©xyz` shows up as
+/// "location", Apple's as `com.apple.quicktime.location.*`).
+pub fn is_location_tag(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("location") || k.contains("gps") || k == "\u{a9}xyz" || k == "xyz"
+}
+
 /// File-level tags that are allowed to change: they describe the muxer, not the media.
 const VOLATILE_TAGS: [&str; 5] = [
     "encoder",
@@ -243,6 +250,7 @@ mod tests {
             },
             interlaced: false,
             dolby_vision: false,
+            dolby_vision_config: None,
             mastering_display: Some("G(0.2650,0.6900)...".into()),
             content_light: Some((1000, 400)),
         }

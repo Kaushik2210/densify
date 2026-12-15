@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use densify_core::manifest::{JobSettings, LivePhotoPolicy, Mode};
+use densify_core::manifest::{
+    DolbyVisionPolicy, JobSettings, LivePhotoPolicy, Mode, MotionPhotoPolicy,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -73,14 +75,38 @@ pub struct SettingsArgs {
     #[arg(long, value_parser = ranged_f64(0.0, 0.99))]
     pub min_gain: Option<f64>,
 
-    /// What to do with iPhone Live Photo pairs.
+    /// iPhone Live Photos (a still and its video, linked): compress both
+    /// keeping the link, keep them untouched, or compress the still only.
     #[arg(long, value_enum, default_value_t = LivePhotoArg::Compress)]
     pub live_photo: LivePhotoArg,
 
-    /// Remove GPS location from outputs. Not implemented yet: densify refuses
-    /// to start rather than keep the locations.
+    /// Motion Photos (Google, Samsung): re-encode the video inside and keep one
+    /// file, write the photo and video as two files, or leave them untouched.
+    #[arg(long, value_enum, default_value_t = MotionPhotoArg::Rebuild)]
+    pub motion_photo: MotionPhotoArg,
+
+    /// Dolby Vision video: leave it untouched (re-encoding drops its dynamic
+    /// metadata), or re-encode its HDR10/HLG/SDR base layer to AV1 (profile 8).
+    #[arg(long, value_enum, default_value_t = DolbyVisionArg::Skip)]
+    pub dolby_vision: DolbyVisionArg,
+
+    /// Remove GPS locations from outputs (EXIF, XMP, video location tags).
+    /// Originals are never changed; files left as they are keep theirs.
     #[arg(long)]
     pub strip_gps: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum MotionPhotoArg {
+    Rebuild,
+    Split,
+    Keep,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DolbyVisionArg {
+    Skip,
+    BaseLayer,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -113,6 +139,15 @@ impl From<SettingsArgs> for JobSettings {
                 LivePhotoArg::Compress => LivePhotoPolicy::Compress,
                 LivePhotoArg::Keep => LivePhotoPolicy::Keep,
                 LivePhotoArg::StillOnly => LivePhotoPolicy::StillOnly,
+            },
+            motion_photo: match a.motion_photo {
+                MotionPhotoArg::Rebuild => MotionPhotoPolicy::Rebuild,
+                MotionPhotoArg::Split => MotionPhotoPolicy::Split,
+                MotionPhotoArg::Keep => MotionPhotoPolicy::Keep,
+            },
+            dolby_vision: match a.dolby_vision {
+                DolbyVisionArg::Skip => DolbyVisionPolicy::Skip,
+                DolbyVisionArg::BaseLayer => DolbyVisionPolicy::BaseLayer,
             },
         }
     }

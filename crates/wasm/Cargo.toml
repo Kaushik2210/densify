@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 densify-core.workspace = true
 densify-image.workspace = true
+densify-phone.workspace = true
 wasm-bindgen = "0.2.130"
 
 [lints]

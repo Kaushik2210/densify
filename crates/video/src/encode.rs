@@ -72,7 +72,7 @@ impl Encoder<'_> {
     /// untouched, so variable frame rate phone video keeps its timing.
     fn av1_args(&self, crf: u8) -> Vec<OsString> {
         let gop = (self.video.fps * 10.0).round().clamp(10.0, 600.0) as u32;
-        args![
+        let mut a = args![
             "-c:v:0",
             "libsvtav1",
             "-crf:v:0",
@@ -85,7 +85,13 @@ impl Encoder<'_> {
             gop.to_string(),
             "-fps_mode",
             "passthrough",
-        ]
+        ];
+        if self.video.dolby_vision {
+            // The decoder passes Dolby Vision metadata along with each frame;
+            // keep the encoder from writing it into the AV1 stream.
+            a.extend(args!["-dolbyvision:v:0", "0"]);
+        }
+        a
     }
 
     /// Encode the frames in `window` of the main video at `crf` into `out`, an

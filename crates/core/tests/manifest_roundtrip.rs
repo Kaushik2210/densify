@@ -41,6 +41,7 @@ fn manifest_survives_save_and_load() {
                 blake3: m.entries[0].input_blake3.clone(),
             },
             notes: vec!["kept for the test".into()],
+            extra_outputs: Vec::new(),
         },
     )
     .unwrap();

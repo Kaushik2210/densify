@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use densify_core::{Mode, Verification};
+use densify_core::{DolbyVisionPolicy, LivePhotoPolicy, Mode, MotionPhotoPolicy, Verification};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -57,6 +57,93 @@ impl Status {
     }
 }
 
+/// What a job compresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Video,
+    Heic,
+    MotionPhoto,
+    /// A still and its video, uploaded separately, processed as one unit.
+    LivePhoto,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Video => "video",
+            Kind::Heic => "heic",
+            Kind::MotionPhoto => "motion_photo",
+            Kind::LivePhoto => "live_photo",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        Some(match s {
+            "video" => Kind::Video,
+            "heic" => Kind::Heic,
+            "motion_photo" => Kind::MotionPhoto,
+            "live_photo" => Kind::LivePhoto,
+            _ => return None,
+        })
+    }
+}
+
+/// A job's phone options, stored as JSON with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobOptions {
+    #[serde(default)]
+    pub strip_gps: bool,
+    #[serde(default)]
+    pub live_photo: LivePhotoPolicy,
+    #[serde(default)]
+    pub motion_photo: MotionPhotoPolicy,
+    #[serde(default)]
+    pub dolby_vision: DolbyVisionPolicy,
+    /// JPEG XL distance for photos (HEIC, a Live Photo's still).
+    #[serde(default = "default_distance")]
+    pub distance: f32,
+    /// The smallest saving asked for, if one was; each part's default
+    /// applies otherwise (10% for HEIC).
+    #[serde(default)]
+    pub min_gain: Option<f64>,
+}
+
+fn default_distance() -> f32 {
+    1.0
+}
+
+impl Default for JobOptions {
+    fn default() -> Self {
+        Self {
+            strip_gps: false,
+            live_photo: LivePhotoPolicy::default(),
+            motion_photo: MotionPhotoPolicy::default(),
+            dolby_vision: DolbyVisionPolicy::default(),
+            distance: default_distance(),
+            min_gain: None,
+        }
+    }
+}
+
+/// A result file after the first: `output-<n>.<ext>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtraOutput {
+    pub ext: String,
+    pub size: u64,
+    /// Named after the job's second upload (a Live Photo's video).
+    #[serde(default)]
+    pub pair: bool,
+}
+
+/// One downloadable result.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutputView {
+    pub download: String,
+    pub file_name: String,
+    pub size: u64,
+}
+
 pub fn parse_mode(s: &str) -> Option<Mode> {
     match s {
         "visual" => Some(Mode::Visual),
@@ -76,6 +163,7 @@ pub fn mode_str(mode: Mode) -> &'static str {
 pub struct JobView {
     pub id: Uuid,
     pub status: Status,
+    pub kind: Kind,
     pub mode: Mode,
     pub vmaf_target: f64,
     /// What the job is doing now, while it runs.
@@ -107,6 +195,10 @@ pub struct JobView {
     /// The name the download will have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Every result, once done: the one above first, then any others (a
+    /// Live Photo's video, a split Motion Photo's video).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputView>,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
@@ -124,10 +216,36 @@ impl JobView {
             .ok_or_else(|| anyhow::anyhow!("unknown job status {:?}", row.status))?;
         let mode = parse_mode(&row.mode)
             .ok_or_else(|| anyhow::anyhow!("unknown job mode {:?}", row.mode))?;
+        let kind = Kind::parse(&row.kind)
+            .ok_or_else(|| anyhow::anyhow!("unknown job kind {:?}", row.kind))?;
         let done = status == Status::Done;
+        let extra: Vec<ExtraOutput> = serde_json::from_str(&row.extra_outputs)?;
+        let mut outputs = Vec::new();
+        if done && let Some(ext) = row.output_ext.as_deref() {
+            let first =
+                row.output_size.unwrap_or(0) as u64 - extra.iter().map(|e| e.size).sum::<u64>();
+            outputs.push(OutputView {
+                download: format!("/api/jobs/{id}/download"),
+                file_name: download_name(row.name.as_deref(), &id, ext),
+                size: first,
+            });
+            for (n, e) in extra.iter().enumerate() {
+                let stem = if e.pair {
+                    row.pair_name.as_deref()
+                } else {
+                    row.name.as_deref()
+                };
+                outputs.push(OutputView {
+                    download: format!("/api/jobs/{id}/download/{}", n + 1),
+                    file_name: download_name(stem, &id, &e.ext),
+                    size: e.size,
+                });
+            }
+        }
         Ok(JobView {
             id,
             status,
+            kind,
             mode,
             vmaf_target: row.vmaf_target,
             stage: None,
@@ -150,6 +268,7 @@ impl JobView {
                 .as_deref()
                 .filter(|_| done)
                 .map(|ext| download_name(row.name.as_deref(), &id, ext)),
+            outputs,
             created_at: row.created_at,
             started_at: row.started_at,
             finished_at: row.finished_at,
@@ -263,7 +382,46 @@ mod tests {
             started_at: Some(2),
             finished_at: Some(3),
             expires_at: Some(4),
+            kind: "video".into(),
+            options: "{}".into(),
+            pair_name: None,
+            extra_outputs: "[]".into(),
         }
+    }
+
+    #[test]
+    fn a_live_photo_offers_its_still_and_its_video() {
+        let row = JobRow {
+            kind: "live_photo".into(),
+            output_ext: Some("jxl".into()),
+            output_size: Some(300),
+            pair_name: Some("IMG_1234".into()),
+            extra_outputs: r#"[{"ext":"mp4","size":200,"pair":true}]"#.into(),
+            ..row()
+        };
+        let v = JobView::from_row(&row).unwrap();
+        assert_eq!(v.kind, Kind::LivePhoto);
+        let files: Vec<(&str, &str, u64)> = v
+            .outputs
+            .iter()
+            .map(|o| (o.download.as_str(), o.file_name.as_str(), o.size))
+            .collect();
+        let id = Uuid::nil();
+        assert_eq!(
+            files,
+            [
+                (
+                    format!("/api/jobs/{id}/download").as_str(),
+                    "IMG_1234.jxl",
+                    100
+                ),
+                (
+                    format!("/api/jobs/{id}/download/1").as_str(),
+                    "IMG_1234.mp4",
+                    200
+                ),
+            ]
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 // Runs densify's Rust core (compiled to wasm) off the main thread. One job at a
 // time; the pool runs several workers for parallelism.
-import init, { compress, detectCategory, isWorthKeeping, restoreJpeg } from "../wasm/densify_wasm.js";
+import init, { classify, compress, isWorthKeeping, restoreJpeg } from "../wasm/densify_wasm.js";
 import type { Job, JobResult, Verification, WorkerMessage } from "../lib/protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
@@ -12,18 +12,25 @@ const ready = init({ module_or_path: new URL("../wasm/densify_wasm_bg.wasm", imp
   (e: unknown) => post({ type: "init-failed", reason: String(e) }),
 );
 
+// Phone media goes to the densify server or CLI. HEIC is decoded there
+// because its HEVC images need a decoder that browsers don't expose to pages
+// (and libheif's wasm build adds megabytes); Motion Photos and Live Photos
+// carry video, which is encoded with ffmpeg.
 const SKIP: Record<string, string> = {
-  heic: "HEIC photos need the CLI or self-hosted server (coming with phone-media support)",
-  video: "Videos are compressed by the CLI or self-hosted server",
-  "live-photo": "Live Photos need the CLI or self-hosted server",
-  "motion-photo": "Motion Photos need the CLI or self-hosted server",
+  heic: "HEIC photos are converted by the densify server or CLI, which decode HEVC",
+  video: "Videos are compressed by the densify server or CLI",
+  "dolby-vision": "Dolby Vision video is handled by the densify server or CLI (left as it is unless you opt in)",
+  "live-photo": "Live Photos are processed by the densify server or CLI, both halves together",
+  "motion-photo":
+    "Motion Photo: compressing it here would drop the video inside; the densify server or CLI keeps it whole",
   unsupported: "Not an image format densify understands",
 };
 
 function run(job: Job, start: number): JobResult {
   const input = new Uint8Array(job.bytes);
   const ms = () => performance.now() - start;
-  const category = detectCategory(input.subarray(0, 256));
+  // The whole file: a Motion Photo starts like any JPEG.
+  const category = classify(input);
 
   if (category === "jxl") {
     try {
@@ -49,8 +56,8 @@ function run(job: Job, start: number): JobResult {
     return { id: job.id, status: "skipped", reason: SKIP[category] ?? SKIP.unsupported, ms: ms() };
   }
 
-  const { mode, distance, effort, minGain } = job.settings;
-  const out = compress(input, mode === "exact", distance, effort);
+  const { mode, distance, effort, minGain, stripGps } = job.settings;
+  const out = compress(input, mode === "exact", distance, effort, stripGps);
   if (out.status !== "done") {
     return { id: job.id, status: out.status as "skipped" | "failed", reason: out.reason, ms: ms() };
   }

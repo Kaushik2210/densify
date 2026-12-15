@@ -3,12 +3,11 @@
 Shrink images and videos — including multi-hour videos and phone camera media — to the
 smallest size that keeps their content. Rust core, web app + CLI. **Work in progress.**
 
-Status: milestone 5 of 8. Images work in the CLI and in the browser (`web/`); video works in
-the CLI and through the HTTP server (`densify-server`), whose upload and progress screens in
-the web app arrive in milestone 7. Phone media (HEIC, Live Photos, Motion Photos) arrives in
-milestone 6; until then those files stay pending in a CLI job, and `densify resume` picks
-them up later. `--strip-gps` isn't implemented yet either, so densify refuses to start with
-it rather than keep locations you asked to remove.
+Status: milestone 6 of 8. Images work in the CLI and in the browser (`web/`). Video and
+phone media (HEIC, Live Photos, Motion Photos, Dolby Vision) work in the CLI and through the
+HTTP server (`densify-server`), whose upload and progress screens in the web app arrive in
+milestone 7. Until then the browser recognises phone media and leaves it whole rather than
+compress half of it.
 
 ## Guarantees (enforced in `densify-core`)
 
@@ -103,27 +102,67 @@ Without them, videos stay pending and `densify resume` picks them up once ffmpeg
 Known limitations:
 
 - VMAF was designed for SDR video; for HDR its score is only a rough guide.
-- ffmpeg stores an MP4's GPS location in a `loci` box, while Android galleries read the
-  `©xyz` atom, so they may not show the location of a re-written MP4. Phone media work in
-  milestone 6 will address this.
 - Audio is copied as it is, even uncompressed PCM.
+
+## Phone media
+
+Folders straight off a phone, in the CLI (`densify ./DCIM`) and on the server.
+
+| File | What densify does | Kept as it is when |
+|---|---|---|
+| HEIC (visual mode) | decodes it and writes JXL, with EXIF, orientation, date and location (unless `--strip-gps`) | under 10% smaller (`--min-gain`), or it holds an HDR gain map, depth or other auxiliary image, HDR (PQ/HLG) or a codec other than HEVC: a JXL couldn't carry them, and the report says which |
+| HEIC (exact mode) | nothing: no bit-exact recompression exists, so it's reported as already efficient | always |
+| Live Photo (a still and its `.MOV`) | still → JXL (HEIC/JPEG as above), video → AV1 MP4 with Apple's content identifier, the still-image-time track and its other metadata copied over | either half can't be done or the identifiers in the outputs don't match: then **both** stay original ("Live Photo link would break") |
+| Motion Photo (Google `MVIMG`/`PXL_*.MP.jpg`, Samsung) | keeps the photo, re-encodes the video inside to AV1 and rebuilds the file with corrected XMP offsets (and Samsung's trailer) | the rebuilt file doesn't parse back to the same photo and a playable video |
+| Phone video | AV1 at a VMAF target, keeping rotation, creation date, location and HDR10/HLG | as for any video |
+| Dolby Vision video | nothing by default: re-encoding drops its dynamic metadata | always, unless `--dolby-vision base-layer` re-encodes a profile 8 file's HDR10/HLG/SDR base layer |
+
+Live Photos are paired by Apple's content identifier (the still's MakerNote and the video's
+QuickTime metadata), falling back to the same name in the same folder. A pair is one unit: it
+is processed together, both results are written together, and the link is checked in the
+outputs. `--live-photo keep` leaves pairs untouched, `--live-photo still-only` compresses the
+still and leaves the video out of the output.
+
+`--motion-photo split` writes the photo (JXL) and its video (MP4) as two files instead, and
+`--motion-photo keep` leaves Motion Photos untouched. HEIC Motion Photos are left untouched for
+now, with a reason.
+
+`--strip-gps` removes locations from EXIF, XMP (including MPF images), QuickTime/MP4 location
+tags and Apple's location key, and leaves out GoPro/camera telemetry tracks that carry GPS;
+the output is checked for any location left. When locations are kept, video outputs also get
+the `©xyz` atom Android galleries read (ffmpeg writes only a `loci` box).
+
+Why HEIC is decoded natively (CLI and server) and not in the browser: browsers other than
+Safari don't decode HEVC for web pages, so the page would need its own HEVC decoder in wasm
+(libheif-js and libde265 add megabytes, decode 12-megapixel tile grids slowly, and shipping an
+HEVC decoder to every visitor raises patent-licensing questions). densify parses the HEIF
+container in Rust (tile grids, rotation and mirroring, EXIF/XMP, colour information, gain maps
+and auxiliary images, all checked) and decodes the HEVC tiles with the ffmpeg it already needs
+for video. libheif-rs needs the C library at build time, so it isn't used; nothing in densify
+depends on it.
 
 ## Server
 
-`densify-server` takes videos over HTTP for the web app: resumable uploads (the
-[tus](https://tus.io) 1.0.0 protocol, for tus-js-client), a job queue that survives restarts,
-and progress as server-sent events. Images never reach it; the web app does them in the
-browser.
+`densify-server` takes videos and phone media over HTTP for the web app: resumable uploads
+(the [tus](https://tus.io) 1.0.0 protocol, for tus-js-client), a job queue that survives
+restarts, and progress as server-sent events. Plain photos never reach it; the web app does
+them in the browser, and the server refuses them.
 
 | Endpoint | |
 |---|---|
 | `GET /api/info` | version, available modes and this server's limits |
 | `POST /api/uploads`, `HEAD`/`PATCH`/`DELETE /api/uploads/{id}` | tus, with the creation, termination and expiration extensions |
 | `POST /api/jobs` `{"upload_id", "mode": "visual" \| "exact", "vmaf": 90–98, "min_gain": 0–0.9}` | queue a finished upload |
-| `GET /api/jobs/{id}` | status, stage, progress, result |
+| `GET /api/jobs/{id}` | status, stage, progress, `kind`, result and its `outputs` |
 | `GET /api/jobs/{id}/events` | the same as `status` events, until the job finishes |
-| `GET /api/jobs/{id}/download` | the result |
+| `GET /api/jobs/{id}/download`, `.../download/{n}` | the result; `n` ≥ 1 for a Live Photo's video or a split Motion Photo's video |
 | `DELETE /api/jobs/{id}` | cancel and delete |
+
+The kind of job follows from what was uploaded: a video, a HEIC photo, a Motion Photo, or a
+Live Photo, which is two uploads in one job (`"video_upload_id"` for the `.MOV`; their
+identifiers must match). Optional fields: `"distance"` (0.5–3.0) for photos, `"strip_gps"`,
+`"live_photo": "compress" | "still-only"`, `"motion_photo": "rebuild" | "split"` and
+`"dolby_vision": "skip" | "base-layer"`, as in the CLI.
 
 A job that was running when the server stopped (shutdown or crash) is queued again on the
 next start and carries on from its finished chunks; its status then reports `resumed`.
@@ -138,10 +177,12 @@ Privacy and safety:
 - Logs name routes (`/api/jobs/{id}`), never URLs, and identify jobs by an 8-character prefix
   of their ID; no file names or metadata are logged.
 - Uploads are checked by their first bytes as soon as those arrive: anything that isn't MP4,
-  MOV, Matroska/WebM or AVI is refused and deleted. A finished upload is probed before it is
-  queued, so unreadable or over-long videos are refused at once.
+  MOV, Matroska/WebM, AVI, JPEG or HEIC is refused and deleted. A finished upload is classified
+  (and videos probed) before it is queued, so plain photos, unreadable or over-long videos and
+  mismatched Live Photo halves are refused at once.
 - ffmpeg runs with timeouts: probes are bounded, a stalled encode is stopped, and a job has a
-  maximum running time.
+  maximum running time. HEIC decoding is capped at 268 megapixels and 4096 tiles, with a
+  timeout and a cap on decoded bytes, and photos at 256 MB.
 - Requests are rate-limited per client address, JSON bodies are capped at 64 KB, uploads at
   `MAX_UPLOAD_GB`, and CORS only admits `ALLOWED_ORIGIN`.
 
@@ -175,8 +216,11 @@ SELF_HOSTED=true cargo run --release -p densify-server
 
 `web/` is a Next.js app that runs the same Rust code, compiled to wasm, in Web Workers:
 files never leave the device, and in production the Content-Security-Policy only allows
-requests to the page's own origin. It handles images; video needs the CLI or the server
-(whose screens in the web app arrive in milestone 7). Needs the `wasm32-unknown-unknown`
+requests to the page's own origin. It handles images; video and phone media need the CLI or
+the server (whose screens in the web app arrive in milestone 7). Dropped folders are
+classified with the same Rust code as the CLI: Motion Photos are recognised by their contents
+rather than compressed as plain JPEGs, and Live Photo stills and videos are paired (by
+identifier, then name) so that neither half is compressed without the other. Needs the `wasm32-unknown-unknown`
 target and `wasm-bindgen-cli` at the version in `Cargo.lock`.
 
 ```sh

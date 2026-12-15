@@ -13,7 +13,10 @@ pub mod verify;
 
 pub use error::{Error, Result};
 pub use kind::{Category, MediaKind};
-pub use manifest::{Entry, EntryStatus, JobSettings, Manifest, Mode};
+pub use manifest::{
+    DolbyVisionPolicy, Entry, EntryStatus, JobSettings, LivePhotoPolicy, Manifest, Mode,
+    MotionPhotoPolicy,
+};
 pub use verify::{Decision, Verification};
 
 /// Byte count in decimal units, e.g. `1.5 MB`, as shown in reports.

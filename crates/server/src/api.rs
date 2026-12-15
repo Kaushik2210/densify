@@ -11,7 +11,11 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use densify_core::Mode;
+use densify_core::kind::SNIFF_LEN;
+use densify_core::{
+    Category, DolbyVisionPolicy, LivePhotoPolicy, MediaKind, Mode, MotionPhotoPolicy,
+};
+use densify_video::Tools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -22,8 +26,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::hub::{JobView, Status, download_name, mode_str};
-use crate::store::JobRow;
+use crate::hub::{ExtraOutput, JobOptions, JobView, Kind, Status, download_name, mode_str};
+use crate::store::{JobRow, Upload};
 use crate::tus::parse_id;
 use crate::util::{content_disposition, now, short};
 
@@ -55,11 +59,22 @@ pub async fn info(State(s): State<AppState>) -> Json<Value> {
 #[serde(deny_unknown_fields)]
 pub struct NewJob {
     upload_id: String,
+    /// A Live Photo's video, uploaded on its own. Makes the job a Live Photo
+    /// pair whose still is `upload_id`: the two are processed as one unit.
+    video_upload_id: Option<String>,
     mode: Mode,
     /// VMAF target for visual mode, 90 to 98. Default 95.
     vmaf: Option<f64>,
-    /// Smallest saving worth keeping, 0 to 0.9. Default 0.
+    /// Smallest saving worth keeping, 0 to 0.9. Default 0, or 0.1 for HEIC.
     min_gain: Option<f64>,
+    /// JPEG XL distance for photos, 0.5 to 3. Default 1.
+    distance: Option<f32>,
+    /// Remove locations from the results.
+    #[serde(default)]
+    strip_gps: bool,
+    live_photo: Option<LivePhotoPolicy>,
+    motion_photo: Option<MotionPhotoPolicy>,
+    dolby_vision: Option<DolbyVisionPolicy>,
 }
 
 async fn discard_upload(s: &AppState, id: Uuid) {
@@ -67,38 +82,13 @@ async fn discard_upload(s: &AppState, id: Uuid) {
     let _ = tokio::fs::remove_file(s.dirs.upload(id)).await;
 }
 
-/// `POST /api/jobs`: queue a finished upload for compression.
-pub async fn create(
-    State(s): State<AppState>,
-    body: Result<Json<NewJob>, JsonRejection>,
-) -> ApiResult<Response> {
-    let Json(req) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let vmaf = req.vmaf.unwrap_or(95.0);
-    if !(90.0..=98.0).contains(&vmaf) {
-        return Err(ApiError::bad_request("vmaf must be from 90 to 98"));
-    }
-    let min_gain = req.min_gain.unwrap_or(0.0);
-    if !(0.0..=0.9).contains(&min_gain) {
-        return Err(ApiError::bad_request("min_gain must be from 0 to 0.9"));
-    }
-    let unavailable = |why: String| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("this server can't process videos: {why}"),
-        )
-    };
-    let tools = s.tools.clone().map_err(unavailable)?;
-    tools
-        .require(req.mode)
-        .map_err(|e| unavailable(e.to_string()))?;
+/// The largest photo the server reads whole.
+const MAX_PHOTO: i64 = 256 << 20;
 
-    let upload_id = parse_id(&req.upload_id, "upload")?;
-    let _guard = s
-        .lock_upload(upload_id)
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the upload is still receiving data"))?;
+async fn finished_upload(s: &AppState, id: Uuid) -> ApiResult<Upload> {
     let upload = s
         .store
-        .upload(upload_id)
+        .upload(id)
         .await?
         .ok_or_else(|| ApiError::not_found("upload"))?;
     if upload.received < upload.length {
@@ -110,43 +100,228 @@ pub async fn create(
             ),
         ));
     }
+    Ok(upload)
+}
 
-    // Read the file now, so one that isn't a readable video, or is too long
-    // for this server, is refused before it waits in the queue.
-    let path = s.dirs.upload(upload_id);
+async fn head(path: &std::path::Path) -> std::io::Result<MediaKind> {
+    let mut buf = vec![0u8; SNIFF_LEN];
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]).await? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(MediaKind::detect(&buf[..filled]))
+}
+
+/// Probe a video upload, refusing one that has no video or is too long.
+async fn probe_video(
+    s: &AppState,
+    tools: &Tools,
+    path: &std::path::Path,
+) -> Result<densify_video::Probe, String> {
     let probed = tokio::task::spawn_blocking({
-        let (tools, path) = (tools.clone(), path.clone());
+        let (tools, path) = (tools.clone(), path.to_path_buf());
         move || densify_video::probe(&tools, &path)
     })
-    .await?;
-    let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
+    .await
+    .map_err(|e| e.to_string())?;
     let probe = match probed {
         Ok(p) if p.video.is_some() => p,
-        Ok(_) => {
-            discard_upload(&s, upload_id).await;
-            return Err(refuse("this file has no video stream".into()));
-        }
+        Ok(_) => return Err("this file has no video stream".into()),
         Err(e) => {
-            discard_upload(&s, upload_id).await;
-            return Err(refuse(format!(
+            return Err(format!(
                 "couldn't read this video: {}",
                 s.scrub(&e.to_string())
-            )));
+            ));
         }
     };
     if let Some(max) = s.cfg.max_video_minutes
         && probe.duration > max * 60.0
     {
-        discard_upload(&s, upload_id).await;
-        return Err(refuse(format!(
+        return Err(format!(
             "this video is {:.0} minutes long; this server takes videos up to {max} minutes",
             (probe.duration / 60.0).ceil()
-        )));
+        ));
     }
+    Ok(probe)
+}
+
+/// `POST /api/jobs`: queue finished uploads for compression. One upload is a
+/// video, a HEIC photo or a Motion Photo (the server tells which); a still
+/// and its video make a Live Photo.
+pub async fn create(
+    State(s): State<AppState>,
+    body: Result<Json<NewJob>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(req) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let vmaf = req.vmaf.unwrap_or(95.0);
+    if !(90.0..=98.0).contains(&vmaf) {
+        return Err(ApiError::bad_request("vmaf must be from 90 to 98"));
+    }
+    if let Some(g) = req.min_gain
+        && !(0.0..=0.9).contains(&g)
+    {
+        return Err(ApiError::bad_request("min_gain must be from 0 to 0.9"));
+    }
+    let distance = req.distance.unwrap_or(1.0);
+    if !(0.5..=3.0).contains(&distance) {
+        return Err(ApiError::bad_request("distance must be from 0.5 to 3"));
+    }
+    if req.live_photo == Some(LivePhotoPolicy::Keep)
+        || req.motion_photo == Some(MotionPhotoPolicy::Keep)
+    {
+        return Err(ApiError::bad_request(
+            "'keep' leaves the files as they are, so there's nothing to upload",
+        ));
+    }
+    let options = JobOptions {
+        strip_gps: req.strip_gps,
+        live_photo: req.live_photo.unwrap_or_default(),
+        motion_photo: req.motion_photo.unwrap_or_default(),
+        dolby_vision: req.dolby_vision.unwrap_or_default(),
+        distance,
+        min_gain: req.min_gain,
+    };
+    let unavailable = |why: String| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("this server can't process these files: {why}"),
+        )
+    };
+    let tools = s.tools.clone().map_err(unavailable)?;
+
+    let upload_id = parse_id(&req.upload_id, "upload")?;
+    let video_id = req
+        .video_upload_id
+        .as_deref()
+        .map(|v| parse_id(v, "upload"))
+        .transpose()?;
+    if video_id == Some(upload_id) {
+        return Err(ApiError::bad_request(
+            "a Live Photo needs two different uploads",
+        ));
+    }
+    let busy = || ApiError::new(StatusCode::CONFLICT, "the upload is still receiving data");
+    let _guard = s.lock_upload(upload_id).ok_or_else(busy)?;
+    let _video_guard = match video_id {
+        Some(v) => Some(s.lock_upload(v).ok_or_else(busy)?),
+        None => None,
+    };
+    let upload = finished_upload(&s, upload_id).await?;
+    let video_upload = match video_id {
+        Some(v) => Some(finished_upload(&s, v).await?),
+        None => None,
+    };
+
+    // Read the files now, so one this server can't take is refused before
+    // it waits in the queue.
+    let path = s.dirs.upload(upload_id);
+    let video_path = video_id.map(|v| s.dirs.upload(v));
+    let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let discard = async || {
+        discard_upload(&s, upload_id).await;
+        if let Some(v) = video_id {
+            discard_upload(&s, v).await;
+        }
+    };
+    let format = head(&path).await?;
+    let photo = matches!(format, MediaKind::Jpeg | MediaKind::Heic);
+    let category = if photo {
+        if upload.length > MAX_PHOTO {
+            discard().await;
+            return Err(refuse("this photo is too large for this server".into()));
+        }
+        let bytes = tokio::fs::read(&path).await?;
+        Some((densify_phone::classify::refine(format, &bytes), bytes))
+    } else {
+        None
+    };
+    let (kind, duration) = match (&video_path, category) {
+        (Some(video_path), Some((Category::Photo | Category::Heic, still))) => {
+            if let Err(why) = tools.require(req.mode) {
+                return Err(unavailable(why.to_string()));
+            }
+            let probe = match probe_video(&s, &tools, video_path).await {
+                Ok(p) => p,
+                Err(why) => {
+                    discard().await;
+                    return Err(refuse(format!("the Live Photo's video: {why}")));
+                }
+            };
+            let video_id = tokio::task::spawn_blocking({
+                let p = video_path.clone();
+                move || densify_phone::classify::content_identifier_file(&p, MediaKind::Mov)
+            })
+            .await?;
+            if let (Some(a), Some(b)) = (densify_phone::live::still_identifier(&still), video_id)
+                && a != b
+            {
+                discard().await;
+                return Err(refuse(
+                    "the photo and the video belong to different Live Photos".into(),
+                ));
+            }
+            (Kind::LivePhoto, probe.duration)
+        }
+        (Some(_), _) => {
+            discard().await;
+            return Err(refuse(
+                "a Live Photo's still must be a HEIC or JPEG photo".into(),
+            ));
+        }
+        (None, Some((Category::MotionPhoto, _))) => {
+            if format == MediaKind::Heic {
+                discard().await;
+                return Err(refuse(densify_phone::heic::MOTION_HEIC.into()));
+            }
+            if let Err(why) = tools.require(req.mode) {
+                return Err(unavailable(why.to_string()));
+            }
+            (Kind::MotionPhoto, 0.0)
+        }
+        (None, Some((Category::Heic, _))) => {
+            if req.mode == Mode::Exact {
+                discard().await;
+                return Err(refuse(
+                    "already efficient: HEIC has no exact mode, so it stays as it is".into(),
+                ));
+            }
+            (Kind::Heic, 0.0)
+        }
+        (None, Some(_)) => {
+            discard().await;
+            return Err(refuse(
+                "photos are compressed in your browser; this server takes videos, HEIC \
+                 photos, Motion Photos and Live Photos"
+                    .into(),
+            ));
+        }
+        (None, None) => {
+            if let Err(why) = tools.require(req.mode) {
+                return Err(unavailable(why.to_string()));
+            }
+            match probe_video(&s, &tools, &path).await {
+                Ok(p) => (Kind::Video, p.duration),
+                Err(why) => {
+                    discard().await;
+                    return Err(refuse(why));
+                }
+            }
+        }
+    };
+    let min_gain = req
+        .min_gain
+        .unwrap_or(if kind == Kind::Heic { 0.1 } else { 0.0 });
 
     let id = Uuid::new_v4();
     tokio::fs::create_dir_all(s.dirs.job(id)).await?;
     tokio::fs::rename(&path, s.dirs.input(id)).await?;
+    if let Some(v) = &video_path {
+        tokio::fs::rename(v, s.dirs.pair_input(id)).await?;
+    }
     let row = JobRow {
         id: id.to_string(),
         status: Status::Queued.as_str().into(),
@@ -154,8 +329,8 @@ pub async fn create(
         vmaf_target: vmaf,
         min_gain,
         name: upload.name,
-        input_size: upload.length,
-        duration: probe.duration,
+        input_size: upload.length + video_upload.as_ref().map_or(0, |u| u.length),
+        duration,
         output_size: None,
         output_ext: None,
         verification: None,
@@ -165,13 +340,23 @@ pub async fn create(
         started_at: None,
         finished_at: None,
         expires_at: None,
+        kind: kind.as_str().into(),
+        options: serde_json::to_string(&options).map_err(ApiError::internal)?,
+        pair_name: video_upload.as_ref().and_then(|u| u.name.clone()),
+        extra_outputs: "[]".into(),
     };
     if let Err(e) = s.store.insert_job(&row).await {
         let _ = tokio::fs::rename(s.dirs.input(id), &path).await;
+        if let Some(v) = &video_path {
+            let _ = tokio::fs::rename(s.dirs.pair_input(id), v).await;
+        }
         let _ = tokio::fs::remove_dir_all(s.dirs.job(id)).await;
         return Err(e.into());
     }
     s.store.delete_upload(upload_id).await?;
+    if let Some(v) = video_id {
+        s.store.delete_upload(v).await?;
+    }
     let view = JobView::from_row(&row).map_err(ApiError::internal)?;
     s.hub.publish(view.clone());
     s.refresh_queue().await;
@@ -179,8 +364,9 @@ pub async fn create(
     info!(
         job = %short(&id),
         upload = %short(&upload_id),
+        kind = kind.as_str(),
         mode = mode_str(req.mode),
-        seconds = probe.duration.round(),
+        seconds = duration.round(),
         "job queued"
     );
     let view = s.hub.get(id).unwrap_or(view);
@@ -252,6 +438,9 @@ pub async fn events(State(s): State<AppState>, Path(id): Path<String>) -> ApiRes
 
 fn mime(ext: &str) -> &'static str {
     match ext {
+        "jxl" => "image/jxl",
+        "jpg" | "jpeg" => "image/jpeg",
+        "heic" => "image/heic",
         "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
@@ -260,22 +449,51 @@ fn mime(ext: &str) -> &'static str {
     }
 }
 
-/// `GET /api/jobs/{id}/download`: the result. Once it has been sent in full
-/// it is deleted 15 minutes later.
+/// `GET /api/jobs/{id}/download`: the (first) result. Once a result has
+/// been sent in full, the job's results are deleted 15 minutes later.
 pub async fn download(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let id = parse_id(&id, "job")?;
+    serve(s, &id, 0).await
+}
+
+/// `GET /api/jobs/{id}/download/{n}`: result `n`, counting from 0 (a Live
+/// Photo's video, a split Motion Photo's video).
+pub async fn download_nth(
+    State(s): State<AppState>,
+    Path((id, n)): Path<(String, usize)>,
+) -> ApiResult<Response> {
+    serve(s, &id, n).await
+}
+
+async fn serve(s: AppState, id: &str, n: usize) -> ApiResult<Response> {
+    let id = parse_id(id, "job")?;
     let row = s
         .store
         .job(id)
         .await?
         .ok_or_else(|| ApiError::not_found("job"))?;
-    let (Some(ext), "done") = (row.output_ext.as_deref(), row.status.as_str()) else {
+    let (Some(first), "done") = (row.output_ext.as_deref(), row.status.as_str()) else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!("there's nothing to download: the job is {}", row.status),
         ));
     };
-    let file = match tokio::fs::File::open(s.dirs.output(id, ext)).await {
+    let (path, ext, stem) = if n == 0 {
+        (s.dirs.output(id, first), first.to_owned(), row.name.clone())
+    } else {
+        let extra: Vec<ExtraOutput> =
+            serde_json::from_str(&row.extra_outputs).map_err(ApiError::internal)?;
+        let e = extra
+            .get(n - 1)
+            .ok_or_else(|| ApiError::not_found("result"))?;
+        let stem = if e.pair {
+            row.pair_name.clone()
+        } else {
+            row.name.clone()
+        };
+        (s.dirs.extra_output(id, n, &e.ext), e.ext.clone(), stem)
+    };
+    let ext = ext.as_str();
+    let file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ApiError::not_found("result"));
@@ -312,7 +530,7 @@ pub async fn download(State(s): State<AppState>, Path(id): Path<String>) -> ApiR
             info!(job = %short(&id), "result downloaded");
         }
     });
-    let name = download_name(row.name.as_deref(), &id, ext);
+    let name = download_name(stem.as_deref(), &id, ext);
     Ok((
         [
             (header::CONTENT_TYPE, mime(ext).to_owned()),
