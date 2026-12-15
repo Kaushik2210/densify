@@ -13,6 +13,9 @@ the four files that used `std::time::Instant` at it:
 - `src/frame/render.rs`
 - `src/util/profiling.rs`
 
+Its `Cargo.toml` also allows the `deprecated` lint, so newer toolchains don't
+warn about its `fetch_update` calls on every build.
+
 `benches/` was dropped (with its `[[bench]]` entries) to keep the copy small.
 Wired in through `[patch.crates-io]` in the root `Cargo.toml`. Remove this copy
 and the patch once a release fixes the clock call upstream.

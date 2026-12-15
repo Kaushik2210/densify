@@ -40,6 +40,7 @@ fn manifest_survives_save_and_load() {
             verification: Verification::BitExact {
                 blake3: m.entries[0].input_blake3.clone(),
             },
+            notes: vec!["kept for the test".into()],
         },
     )
     .unwrap();

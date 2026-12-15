@@ -72,12 +72,15 @@ fn walk_dir(dir: &Path, exclude: Option<&Path>, out: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
-/// Two inputs can map to the same layout (`a/x.jpg` and `b/x.jpg` passed as files).
-/// Give later ones a numeric suffix so no output ever collides with another.
+/// Two inputs can map to the same output name: `a/x.jpg` and `b/x.jpg` passed as
+/// files, `x.jpg` and `x.png` side by side (both become `x.jxl`), or names that
+/// differ only in case (the same file on Windows and macOS). Give later ones a
+/// numeric suffix so no output ever collides with another.
 fn dedupe_layouts(found: &mut [Found]) {
+    let key = |p: &Path| p.with_extension("").to_string_lossy().to_lowercase();
     let mut seen = HashSet::new();
     for f in found.iter_mut() {
-        if seen.insert(f.layout.clone()) {
+        if seen.insert(key(&f.layout)) {
             continue;
         }
         let stem = f
@@ -96,7 +99,7 @@ fn dedupe_layouts(found: &mut [Found]) {
                 None => format!("{stem}-{n}"),
             };
             let candidate = f.layout.with_file_name(name);
-            if seen.insert(candidate.clone()) {
+            if seen.insert(key(&candidate)) {
                 f.layout = candidate;
                 break;
             }
@@ -143,6 +146,21 @@ mod tests {
         .unwrap();
         assert_eq!(found[0].layout, Path::new("img.jpg"));
         assert_eq!(found[1].layout, Path::new("img-1.jpg"));
+    }
+
+    #[test]
+    fn names_that_differ_only_in_extension_or_case_get_suffixes() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["clip.MOV", "clip.mp4", "IMG.jpg", "img.png"] {
+            std::fs::write(root.path().join(name), name).unwrap();
+        }
+        let found = collect(&[root.path().to_path_buf()], None).unwrap();
+        let mut names: Vec<_> = found
+            .iter()
+            .map(|f| f.layout.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["IMG.jpg", "clip-1.mp4", "clip.MOV", "img-1.png"]);
     }
 
     #[test]

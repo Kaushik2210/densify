@@ -2,6 +2,7 @@
 
 mod args;
 mod commands;
+mod ticker;
 mod walk;
 
 use clap::Parser;

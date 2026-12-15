@@ -115,6 +115,10 @@ pub enum EntryStatus {
         output: PathBuf,
         output_size: u64,
         verification: Verification,
+        /// Anything the user should know about this output, such as streams
+        /// that could not be carried over.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     /// Processed, but the result was not small enough; the original stands.
     NoGain { reason: String },
@@ -277,6 +281,16 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outputs_recorded_before_notes_existed_still_load() {
+        let old = r#"{"state": "done", "output": "a.jxl", "output_size": 4,
+                      "verification": {"kind": "pixel_exact"}}"#;
+        let status: EntryStatus = serde_json::from_str(old).unwrap();
+        assert!(matches!(&status, EntryStatus::Done { notes, .. } if notes.is_empty()));
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("notes"), "{json}");
+    }
 
     #[test]
     fn heic_has_a_higher_default_min_gain() {

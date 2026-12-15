@@ -76,3 +76,78 @@ fn unreachable_min_gain_keeps_the_original() {
     );
     assert!(String::from_utf8_lossy(&r.stdout).contains("no gain"));
 }
+
+/// Needs an ffmpeg with libx264, libsvtav1 and libvmaf; passes (saying so) without.
+#[test]
+fn video_and_photo_side_by_side_get_distinct_outputs_with_original_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_dir = dir.path().join("trip");
+    std::fs::create_dir(&input_dir).unwrap();
+    let clip = input_dir.join("beach.mp4");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=30:d=2",
+        ])
+        .args(["-c:v", "libx264", "-crf", "5", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        eprintln!("skipped: no ffmpeg with libx264");
+        return;
+    }
+    // Same name, different kind: outputs must not collide.
+    std::fs::write(input_dir.join("beach.jpg"), JPEG).unwrap();
+    let out = dir.path().join("out");
+
+    // Relative paths, as people type them.
+    let r = Command::new(env!("CARGO_BIN_EXE_densify"))
+        .current_dir(dir.path())
+        .args(["compress", "trip", "--out", "out", "--preset", "12"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&r.stdout);
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    if stderr.contains("can't be processed") {
+        eprintln!("skipped: {stderr}");
+        return;
+    }
+    assert!(r.status.success(), "{stdout}\n{stderr}");
+
+    let report = densify(&["report", s(&out), "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(doc["summary"]["done"], 2, "{stdout}");
+    let outputs: Vec<&str> = doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["status"]["output"].as_str().unwrap())
+        .collect();
+    assert_ne!(
+        Path::new(outputs[0]).file_stem(),
+        Path::new(outputs[1]).file_stem(),
+        "{outputs:?}"
+    );
+    let video = doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "mp4")
+        .unwrap();
+    assert_eq!(video["status"]["verification"]["kind"], "vmaf");
+
+    let out_clip = out.join(video["status"]["output"].as_str().unwrap());
+    let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    assert_eq!(mtime(&out_clip), mtime(&clip));
+    assert!(
+        !out.join(".densify-work").exists(),
+        "scratch space left behind"
+    );
+}

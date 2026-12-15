@@ -2,16 +2,21 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use densify_core::manifest::{EntryStatus, JobSettings, MANIFEST_FILE, Manifest, Mode, Summary};
-use densify_core::verify::{Decision, decide};
-use densify_core::{Category, Entry, MediaKind, paths};
+use densify_core::verify::{Decision, decide, no_gain_reason};
+use densify_core::{Category, Entry, MediaKind, human_bytes, paths};
+use densify_video::{Outcome, Planned, Progress as VideoProgress, Tools};
 use rayon::prelude::*;
 
 use crate::args::{AnalyzeArgs, Cli, Command, CompressArgs, OutDirArgs, ReportArgs, RestoreArgs};
+use crate::ticker::Ticker;
 use crate::walk;
+
+/// Scratch space for video work (samples, logs), inside the output folder.
+const WORK_DIR: &str = ".densify-work";
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
@@ -67,17 +72,18 @@ fn resume(args: OutDirArgs) -> Result<()> {
     process(&mut manifest, &args.out)
 }
 
-/// Process every pending entry on `settings.jobs` workers. The manifest is saved at
-/// most once a second (and at the end), so an interruption loses little; entries
+/// Process every pending entry: images on `settings.jobs` workers, then videos one
+/// at a time (the encoder already uses every core). The manifest is saved at most
+/// once a second and after each video, so an interruption loses little; entries
 /// in flight stay pending and are redone by `resume`.
 fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
     let pending = manifest.pending();
     let inputs: Vec<PathBuf> = manifest.entries.iter().map(|e| e.input.clone()).collect();
     let settings = manifest.settings.clone();
-    let entries: Vec<Entry> = pending
+    let (videos, entries): (Vec<Entry>, Vec<Entry>) = pending
         .iter()
         .map(|&id| manifest.entries[id].clone())
-        .collect();
+        .partition(|e| e.category == Category::Video);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(settings.jobs)
@@ -87,6 +93,7 @@ fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
         manifest,
         last_save: Instant::now(),
         waiting: 0,
+        videos_waiting: None,
         error: None,
     });
 
@@ -112,7 +119,10 @@ fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
         })
     });
 
-    let p = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut p = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !videos.is_empty() {
+        process_videos(&mut p, &videos, &settings, out, &inputs);
+    }
     p.manifest.save(out)?;
     if let Some(e) = p.error {
         return Err(e.context("could not record progress in the manifest"));
@@ -126,6 +136,14 @@ fn process(manifest: &mut Manifest, out: &Path) -> Result<()> {
             out.display()
         );
     }
+    if let Some((n, why)) = p.videos_waiting {
+        eprintln!(
+            "{} can't be processed: {why}. They stay pending, and `densify resume {}` \
+             will pick them up.",
+            plural(n, "video"),
+            out.display()
+        );
+    }
     Ok(())
 }
 
@@ -133,7 +151,112 @@ struct Progress<'a> {
     manifest: &'a mut Manifest,
     last_save: Instant,
     waiting: usize,
+    /// Videos left pending because ffmpeg is missing or lacks something, and why.
+    videos_waiting: Option<(usize, String)>,
     error: Option<anyhow::Error>,
+}
+
+fn process_videos(
+    p: &mut Progress,
+    videos: &[Entry],
+    settings: &JobSettings,
+    out: &Path,
+    inputs: &[PathBuf],
+) {
+    let tools = match Tools::detect().and_then(|t| t.require(settings.mode).map(|()| t)) {
+        Ok(t) => t,
+        Err(e) => {
+            p.videos_waiting = Some((videos.len(), e.to_string()));
+            return;
+        }
+    };
+    for entry in videos {
+        let status = compress_video(entry, settings, out, inputs, &tools);
+        print_status(entry, &status);
+        if let Err(e) = p.manifest.set_status(entry.id, status) {
+            p.error.get_or_insert(e.into());
+        }
+        if let Err(e) = p.manifest.save(out) {
+            p.error.get_or_insert(e.into());
+        }
+        p.last_save = Instant::now();
+    }
+}
+
+fn compress_video(
+    entry: &Entry,
+    settings: &JobSettings,
+    out: &Path,
+    inputs: &[PathBuf],
+    tools: &Tools,
+) -> EntryStatus {
+    let work = out.join(WORK_DIR).join(entry.id.to_string());
+    let mut ticker = Ticker::new(entry.layout.display().to_string());
+    let mut tmp_written = None;
+    let result = (|| -> Result<EntryStatus> {
+        ticker.update(VideoProgress::Stage(
+            "checking the input is unchanged".into(),
+        ));
+        if std::fs::metadata(&entry.input)?.len() != entry.input_size
+            || densify_core::verify::hash_file(&entry.input)? != entry.input_blake3
+        {
+            return Ok(EntryStatus::Failed {
+                error: "input changed since the job was created".into(),
+            });
+        }
+        // Anything already there is a leftover of an interrupted run of this entry.
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work)?;
+        let plan = match densify_video::plan(tools, &entry.input, settings.mode, &work)? {
+            Planned::Skip(reason) => return Ok(EntryStatus::Skipped { reason }),
+            Planned::Ready(plan) => plan,
+        };
+        let rel = paths::with_extension(&entry.layout, plan.extension());
+        let path = paths::safe_join(out, &rel)?;
+        paths::ensure_not_input(&path, inputs)?;
+        let tmp = tmp_path(&path);
+        paths::ensure_not_input(&tmp, inputs)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        tmp_written = Some(tmp.clone());
+        let opts = densify_video::Options {
+            vmaf_target: f64::from(settings.vmaf_target),
+            preset: settings.preset.unwrap_or(densify_video::DEFAULT_PRESET),
+            min_gain: settings.min_gain_for(entry.category),
+        };
+        Ok(
+            match plan.run(tools, &tmp, &work, &opts, &mut |p| ticker.update(p))? {
+                Outcome::Done {
+                    size,
+                    verification,
+                    notes,
+                } => {
+                    set_mtime(&tmp, std::fs::metadata(&entry.input)?.modified()?)?;
+                    std::fs::rename(&tmp, &path)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    EntryStatus::Done {
+                        output: rel,
+                        output_size: size,
+                        verification,
+                        notes,
+                    }
+                }
+                Outcome::NoGain { reason } => EntryStatus::NoGain { reason },
+                Outcome::Skipped { reason } => EntryStatus::Skipped { reason },
+            },
+        )
+    })();
+    ticker.finish();
+    if let Some(tmp) = tmp_written {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir(out.join(WORK_DIR)); // only succeeds once empty
+    result.unwrap_or_else(|e| EntryStatus::Failed {
+        error: format!("{e:#}"),
+    })
 }
 
 /// Decide and carry out an entry's fate. `None` means "a codec for this is not
@@ -158,7 +281,7 @@ fn process_entry(
             return skip("HEIC has no bit-exact recompression; already efficient, left untouched");
         }
         (Category::Photo, _) => {}
-        // Video lands in milestone 4, phone media in 6.
+        // Phone media (Live Photos, Motion Photos) lands in milestone 6.
         _ => return None,
     }
     Some(match compress_image(entry, settings, out, inputs) {
@@ -197,39 +320,60 @@ fn compress_image(
     };
     let min_gain = settings.min_gain_for(entry.category);
     let output_size = compressed.data.len() as u64;
-    if let Decision::NoGain { gain } = decide(entry.input_size, output_size, min_gain) {
+    if let Decision::NoGain { .. } = decide(entry.input_size, output_size, min_gain) {
         return Ok(EntryStatus::NoGain {
-            reason: format!(
-                "best output was {} ({:.1}% saved), minimum gain is {:.0}%",
-                human_bytes(output_size),
-                gain * 100.0,
-                min_gain * 100.0
-            ),
+            reason: no_gain_reason("the best JPEG XL", entry.input_size, output_size, min_gain),
         });
     }
     let rel = paths::with_extension(&entry.layout, "jxl");
-    write_output(out, &rel, &compressed.data, inputs)?;
+    let mtime = std::fs::metadata(&entry.input)?.modified().ok();
+    write_output(out, &rel, &compressed.data, inputs, mtime)?;
     Ok(EntryStatus::Done {
         output: rel,
         output_size,
         verification: compressed.verification,
+        notes: Vec::new(),
     })
+}
+
+/// Where an output is written before it is verified and renamed into place.
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".densify-tmp");
+    PathBuf::from(name)
+}
+
+/// Give `path` the original's modification time, so outputs sort and sync
+/// like the files they replace.
+fn set_mtime(path: &Path, modified: SystemTime) -> Result<()> {
+    std::fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(modified)
+        .with_context(|| format!("cannot set the time of {}", path.display()))
 }
 
 /// Write an output inside `out`: to a temporary file first, then renamed into
 /// place, so a half-written file never carries the final name. A file already at
 /// the final name can only be a leftover from an interrupted run of this job
-/// (its entry is still pending), so it is replaced.
-fn write_output(out: &Path, rel: &Path, data: &[u8], inputs: &[PathBuf]) -> Result<()> {
+/// (its entry is still pending), so it is replaced. `mtime` is the original's.
+fn write_output(
+    out: &Path,
+    rel: &Path,
+    data: &[u8],
+    inputs: &[PathBuf],
+    mtime: Option<SystemTime>,
+) -> Result<()> {
     let path = paths::safe_join(out, rel)?;
     paths::ensure_not_input(&path, inputs)?;
-    let mut tmp_name = path.clone().into_os_string();
-    tmp_name.push(".densify-tmp");
-    let tmp = PathBuf::from(tmp_name);
+    let tmp = tmp_path(&path);
     let _ = std::fs::remove_file(&tmp);
     {
         let mut f = paths::create_new_output(&tmp)?;
         f.write_all(data)?;
+        if let Some(t) = mtime {
+            f.set_modified(t)?;
+        }
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path).with_context(|| format!("cannot write {}", path.display()))?;
@@ -258,7 +402,8 @@ fn restore(args: RestoreArgs) -> Result<()> {
             if paths::safe_join(&args.out, &rel)?.exists() {
                 bail!("{} already exists in the output folder", rel.display());
             }
-            write_output(&args.out, &rel, &restored.bytes, &inputs)?;
+            let mtime = std::fs::metadata(&f.path)?.modified().ok();
+            write_output(&args.out, &rel, &restored.bytes, &inputs, mtime)?;
             Ok(Some((rel, restored.hash_verified)))
         })();
         match result {
@@ -318,7 +463,7 @@ fn analyze(args: AnalyzeArgs) -> Result<()> {
     for (cat, s) in &by_cat {
         println!("{:<14} {:>7} {:>11}", cat, s.files, human_bytes(s.bytes));
     }
-    println!("(savings estimates need the codecs and are not available in this build yet)");
+    println!("(run `densify compress` to measure savings; inputs are never changed)");
     Ok(())
 }
 
@@ -348,11 +493,18 @@ fn print_status(entry: &Entry, status: &EntryStatus) {
     let name = entry.layout.display();
     match status {
         EntryStatus::Pending => println!("  pending   {name}"),
-        EntryStatus::Done { output_size, .. } => println!(
-            "  done      {name}  {} -> {}",
-            human_bytes(entry.input_size),
-            human_bytes(*output_size)
-        ),
+        EntryStatus::Done {
+            output_size, notes, ..
+        } => {
+            println!(
+                "  done      {name}  {} -> {}",
+                human_bytes(entry.input_size),
+                human_bytes(*output_size)
+            );
+            for note in notes {
+                println!("            note: {note}");
+            }
+        }
         EntryStatus::NoGain { reason } => println!("  no gain   {name}  ({reason})"),
         EntryStatus::Skipped { reason } => println!("  skipped   {name}  ({reason})"),
         EntryStatus::Failed { error } => println!("  failed    {name}  ({error})"),
@@ -393,33 +545,5 @@ fn plural(n: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{n} {noun}s")
-    }
-}
-
-pub fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut unit = 0;
-    while v >= 1000.0 && unit < UNITS.len() - 1 {
-        v /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[unit])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::human_bytes;
-
-    #[test]
-    fn formats_bytes() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(999), "999 B");
-        assert_eq!(human_bytes(1_500), "1.5 KB");
-        assert_eq!(human_bytes(2_000_000_000), "2.0 GB");
     }
 }

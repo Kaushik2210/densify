@@ -63,6 +63,22 @@ pub fn decide(input_size: u64, output_size: u64, min_gain: f64) -> Decision {
     }
 }
 
+/// Why an output of `output_size` was not kept, e.g. "the AV1 file was 2.1 MB,
+/// no smaller than the original".
+pub fn no_gain_reason(what: &str, input_size: u64, output_size: u64, min_gain: f64) -> String {
+    let size = crate::human_bytes(output_size);
+    if output_size >= input_size {
+        format!("{what} was {size}, no smaller than the original")
+    } else {
+        let gain = 1.0 - output_size as f64 / input_size as f64;
+        format!(
+            "{what} was {size}, only {:.1}% smaller; the minimum is {:.0}%",
+            gain * 100.0,
+            min_gain * 100.0
+        )
+    }
+}
+
 /// BLAKE3 of a byte slice, as lowercase hex.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -109,6 +125,18 @@ pub fn verify_pixel_exact<T: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_gain_reasons_read_naturally() {
+        assert_eq!(
+            no_gain_reason("the remuxed file", 1000, 1000, 0.0),
+            "the remuxed file was 1.0 KB, no smaller than the original"
+        );
+        assert_eq!(
+            no_gain_reason("as JPEG XL it", 1000, 950, 0.10),
+            "as JPEG XL it was 950 B, only 5.0% smaller; the minimum is 10%"
+        );
+    }
 
     #[test]
     fn decide_requires_strictly_smaller() {
