@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::Tools;
 use crate::probe::Probe;
-use crate::run::{args, capture, maps};
+use crate::run::{PROBE_TIMEOUT, args, capture, maps};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
@@ -37,8 +37,9 @@ impl Container {
     /// Output options: keep file metadata and chapters; for MP4/MOV also keep
     /// QuickTime metadata keys (camera make, location...) and put the index first
     /// so playback can start before the whole file is read.
-    pub(crate) fn output_args(self) -> Vec<OsString> {
-        let mut a = args!["-map_metadata", "0", "-map_chapters", "0"];
+    pub(crate) fn output_args(self, metadata_from: u32) -> Vec<OsString> {
+        let from = metadata_from.to_string();
+        let mut a = args!["-map_metadata", &from, "-map_chapters", &from];
         if matches!(self, Self::Mp4 | Self::Mov) {
             a.extend(args!["-movflags", "+faststart+use_metadata_tags"]);
         }
@@ -92,11 +93,11 @@ impl Container {
         }
         let out = work.join(format!("mux-test.{}", self.extension()));
         let mut a = args!["-v", "error", "-nostdin", "-y", "-i", input];
-        a.extend(maps(streams));
+        a.extend(maps(0, streams));
         a.extend(args!["-c", "copy", "-copy_unknown", "-t", "1"]);
-        a.extend(self.output_args());
+        a.extend(self.output_args(0));
         a.push(out.clone().into());
-        let ok = capture(&tools.ffmpeg, a).is_ok();
+        let ok = capture(&tools.ffmpeg, a, PROBE_TIMEOUT).is_ok();
         let _ = std::fs::remove_file(&out);
         ok
     }

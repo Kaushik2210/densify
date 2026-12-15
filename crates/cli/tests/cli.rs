@@ -151,3 +151,16 @@ fn video_and_photo_side_by_side_get_distinct_outputs_with_original_times() {
         "scratch space left behind"
     );
 }
+
+#[test]
+fn strip_gps_refuses_to_start_rather_than_keep_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_dir = dir.path().join("photos");
+    std::fs::create_dir(&input_dir).unwrap();
+    std::fs::write(input_dir.join("a.jpg"), JPEG).unwrap();
+    let out = dir.path().join("out");
+    let r = densify(&["compress", s(&input_dir), "--out", s(&out), "--strip-gps"]);
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("--strip-gps isn't implemented yet"));
+    assert!(!out.exists(), "nothing should be written");
+}

@@ -1,12 +1,13 @@
-//! Visual mode: SVT-AV1 at the highest CRF that meets the VMAF target.
+//! Visual mode: SVT-AV1 at the highest CRF that meets the VMAF target, chosen
+//! per chunk on a few short samples.
 
 use std::ffi::OsString;
 use std::path::Path;
 
 use crate::check::{VmafRun, Window, vmaf};
 use crate::probe::Video;
-use crate::run::{args, ffmpeg, maps};
-use crate::{Progress, Result, Tools};
+use crate::run::{Cancel, args, ffmpeg};
+use crate::{Result, Tools};
 
 /// CRF search range. Below 10 the files get huge for no visible gain; above 56
 /// nothing passes a VMAF target of 90 or more.
@@ -14,8 +15,8 @@ pub(crate) const MIN_CRF: u8 = 10;
 const MAX_CRF: u8 = 56;
 /// Seconds per sample.
 const SAMPLE_LEN: f64 = 3.0;
-/// Clips up to this long are measured whole instead of sampled.
-const WHOLE_UP_TO: f64 = 24.0;
+/// Chunks up to this long are measured whole instead of sampled.
+const WHOLE_UP_TO: f64 = 8.0;
 
 /// One CRF measured on the samples.
 #[derive(Debug, Clone, Copy)]
@@ -28,27 +29,27 @@ pub(crate) struct Trial {
 }
 
 impl Trial {
-    /// Video bytes for `duration` seconds at this trial's bitrate. Each sample
+    /// Video bytes for `secs` seconds at this trial's bitrate. Each sample
     /// starts with a keyframe, so this errs high.
-    pub fn estimate(&self, duration: f64) -> f64 {
-        self.bytes as f64 / self.secs.max(0.001) * duration
+    pub fn estimate(&self, secs: f64) -> f64 {
+        self.bytes as f64 / self.secs.max(0.001) * secs
     }
 }
 
-/// Where to take samples: evenly spread, never at the very start or end (intros
-/// and credits are rarely representative). Short clips are measured whole.
-pub(crate) fn sample_windows(duration: f64) -> Vec<Option<Window>> {
-    if duration <= WHOLE_UP_TO {
-        return vec![None];
+/// Where to sample a chunk covering `chunk` (`secs` long): evenly spread
+/// inside it, one per 40 seconds or so. Short chunks are measured whole.
+pub(crate) fn sample_windows(chunk: Window, secs: f64) -> Vec<Window> {
+    if secs <= WHOLE_UP_TO {
+        return vec![chunk];
     }
-    let n = ((duration / 180.0).round() as usize).clamp(3, 8);
+    let n = ((secs / 40.0).round() as usize).clamp(1, 3);
     (1..=n)
         .map(|i| {
-            let centre = duration * i as f64 / (n + 1) as f64;
-            Some(Window {
-                start: (centre - SAMPLE_LEN / 2.0).max(0.0),
-                len: SAMPLE_LEN,
-            })
+            let centre = chunk.start + secs * i as f64 / (n + 1) as f64;
+            Window {
+                start: (centre - SAMPLE_LEN / 2.0).max(chunk.start),
+                len: Some(SAMPLE_LEN),
+            }
         })
         .collect()
 }
@@ -58,12 +59,15 @@ pub(crate) struct Encoder<'a> {
     pub input: &'a Path,
     pub video: &'a Video,
     pub preset: u8,
+    /// Length of the whole input.
     pub duration: f64,
-    pub work: &'a Path,
+    /// Threads for each VMAF measurement.
+    pub threads: usize,
+    pub cancel: Cancel,
 }
 
 impl Encoder<'_> {
-    /// Options for the first output video stream. 10-bit output even from 8-bit
+    /// Options for the output video stream. 10-bit output even from 8-bit
     /// sources: it compresses better and avoids banding. Timestamps pass through
     /// untouched, so variable frame rate phone video keeps its timing.
     fn av1_args(&self, crf: u8) -> Vec<OsString> {
@@ -84,103 +88,111 @@ impl Encoder<'_> {
         ]
     }
 
-    fn measure(
+    /// Encode the frames in `window` of the main video at `crf` into `out`, an
+    /// MP4 holding only that video. MP4 keeps the source's timestamps exactly,
+    /// along with rotation and HDR metadata.
+    pub(crate) fn encode(
         &self,
+        window: Window,
         crf: u8,
-        windows: &[Option<Window>],
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<Trial> {
-        progress(Progress::Stage(format!("testing CRF {crf}")));
+        out: &Path,
+        on_frame: &mut dyn FnMut(u32),
+    ) -> Result<()> {
+        let mut a = args!["-noautorotate"];
+        a.extend(window.input_args());
+        a.extend(args![
+            "-i",
+            self.input,
+            "-map",
+            format!("0:{}", self.video.index)
+        ]);
+        a.extend(self.av1_args(crf));
+        a.extend(args!["-an", "-sn", "-dn", "-f", "mp4", out]);
+        ffmpeg(self.tools, &a, None, &self.cancel, &mut |_, frame| {
+            on_frame(frame)
+        })
+    }
+
+    /// VMAF of `distorted` (a file made by [`Self::encode`]) against the same
+    /// `window` of the input. `scratch` must not be shared with another thread.
+    pub(crate) fn vmaf(
+        &self,
+        distorted: &Path,
+        window: Window,
+        scratch: &Path,
+        subsample: u32,
+        on_fraction: &mut dyn FnMut(f64),
+    ) -> Result<f64> {
+        let run = VmafRun {
+            reference: self.input,
+            ref_stream: self.video.index,
+            window: Some(window),
+            video: self.video,
+            work: scratch,
+            subsample,
+            duration: self.duration,
+            threads: self.threads,
+            cancel: &self.cancel,
+        };
+        vmaf(self.tools, distorted, &run, on_fraction)
+    }
+
+    fn measure(&self, crf: u8, windows: &[Window], scratch: &Path) -> Result<Trial> {
         let (mut weighted, mut bytes, mut secs) = (0.0, 0u64, 0.0);
-        for (i, window) in windows.iter().enumerate() {
-            let sample = self.work.join(format!("sample-{i}.mkv"));
-            let mut a = args!["-noautorotate"];
-            if let Some(w) = window {
-                a.extend(w.input_args());
-            }
-            a.extend(args!["-i", self.input]);
-            a.extend(maps(&[self.video.index]));
-            a.extend(self.av1_args(crf));
-            a.extend(args!["-an", "-sn", "-dn", "-f", "matroska", &sample]);
-            ffmpeg(self.tools, &a, None, &mut |_, _| {})?;
-            let run = VmafRun {
-                reference: self.input,
-                ref_stream: self.video.index,
-                window: *window,
-                video: self.video,
-                work: self.work,
-                subsample: 1,
-                duration: self.duration,
-            };
-            let score = vmaf(self.tools, &sample, &run, &mut |_| {})?;
-            let len = window.map_or(self.duration, |w| w.len);
+        for (i, &window) in windows.iter().enumerate() {
+            let sample = scratch.join(format!("sample-{i}.mp4"));
+            self.encode(window, crf, &sample, &mut |_| {})?;
+            let score = self.vmaf(&sample, window, scratch, 1, &mut |_| {})?;
+            let len = window.secs(self.duration);
             weighted += score * len;
             secs += len;
             bytes += std::fs::metadata(&sample)?.len();
             let _ = std::fs::remove_file(&sample);
-            progress(Progress::Fraction((i + 1) as f64 / windows.len() as f64));
         }
-        let vmaf = weighted / secs.max(0.001);
-        progress(Progress::Stage(format!("CRF {crf} scores VMAF {vmaf:.1}")));
         Ok(Trial {
             crf,
-            vmaf,
+            vmaf: weighted / secs.max(0.001),
             bytes,
             secs,
         })
     }
 
-    /// Binary-search the highest CRF whose sampled VMAF meets `target`.
-    /// `None` when even the lowest CRF falls short.
+    /// The highest CRF whose VMAF on `windows` meets `target`, or `None` when
+    /// even the lowest falls short. Starts at `hint` and moves by `step`
+    /// (doubling while it keeps going the same way) until a passing and a
+    /// failing CRF bracket the answer, then bisects. A good hint, such as a
+    /// neighbouring chunk's CRF, settles it in two or three encodes.
     pub(crate) fn search(
         &self,
+        windows: &[Window],
         target: f64,
-        progress: &mut dyn FnMut(Progress),
+        hint: u8,
+        step: u8,
+        scratch: &Path,
     ) -> Result<Option<Trial>> {
-        let windows = sample_windows(self.duration);
-        // Invariant: `lo` is assumed to pass and `hi` to fail until measured.
-        let (mut lo, mut hi) = (MIN_CRF, MAX_CRF);
-        let mut best: Option<Trial> = None;
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            let t = self.measure(mid, &windows, progress)?;
+        let mut pass: Option<Trial> = None;
+        let mut fail: Option<u8> = None;
+        let mut crf = hint.clamp(MIN_CRF, MAX_CRF);
+        let mut stride = step.max(1);
+        loop {
+            let t = self.measure(crf, windows, scratch)?;
             if t.vmaf >= target {
-                lo = mid;
-                best = Some(t);
+                if pass.is_none_or(|p| t.crf > p.crf) {
+                    pass = Some(t);
+                }
             } else {
-                hi = mid;
+                fail = Some(fail.map_or(crf, |f| f.min(crf)));
             }
+            crf = match (pass.map(|p| p.crf), fail) {
+                (Some(p), Some(f)) if f > p + 1 => p + (f - p) / 2,
+                (Some(_), Some(_)) => break,
+                (Some(p), None) if p < MAX_CRF => p.saturating_add(stride).min(MAX_CRF),
+                (None, Some(f)) if f > MIN_CRF => f.saturating_sub(stride).max(MIN_CRF),
+                _ => break,
+            };
+            stride = stride.saturating_mul(2);
         }
-        if best.is_none() {
-            let t = self.measure(MIN_CRF, &windows, progress)?;
-            if t.vmaf >= target {
-                best = Some(t);
-            }
-        }
-        Ok(best)
-    }
-
-    /// Encode the whole file: main video to AV1, `copied` streams untouched.
-    pub(crate) fn encode(
-        &self,
-        crf: u8,
-        copied: &[u32],
-        output_args: Vec<OsString>,
-        output: &Path,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<()> {
-        progress(Progress::Stage(format!("encoding AV1 at CRF {crf}")));
-        let mut a = args!["-noautorotate", "-i", self.input];
-        a.extend(maps(&[self.video.index]));
-        a.extend(maps(copied));
-        a.extend(args!["-c", "copy", "-copy_unknown"]);
-        a.extend(self.av1_args(crf));
-        a.extend(output_args);
-        a.push(output.into());
-        let duration = self.duration.max(0.001);
-        ffmpeg(self.tools, &a, None, &mut |t, _| {
-            progress(Progress::Fraction((t / duration).min(1.0)));
-        })
+        Ok(pass)
     }
 }
 
@@ -189,18 +201,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_clips_are_measured_whole() {
-        assert_eq!(sample_windows(10.0), vec![None]);
+    fn short_chunks_are_measured_whole() {
+        let chunk = Window {
+            start: 5.0,
+            len: Some(6.0),
+        };
+        assert_eq!(sample_windows(chunk, 6.0), vec![chunk]);
     }
 
     #[test]
-    fn samples_spread_through_long_videos() {
-        let w = sample_windows(2.0 * 3600.0);
-        assert_eq!(w.len(), 8);
-        let first = w[0].unwrap();
-        let last = w[7].unwrap();
-        assert!(first.start > 600.0 && last.start + last.len < 6600.0);
-        assert_eq!(sample_windows(60.0).len(), 3);
+    fn samples_spread_through_a_chunk() {
+        let chunk = Window {
+            start: 100.0,
+            len: Some(120.0),
+        };
+        let w = sample_windows(chunk, 120.0);
+        assert_eq!(w.len(), 3);
+        assert!(w[0].start > 100.0 && w[2].start + SAMPLE_LEN < 220.0);
+        let short = Window {
+            start: 0.0,
+            len: None,
+        };
+        assert_eq!(sample_windows(short, 20.0).len(), 1);
     }
 
     #[test]

@@ -29,6 +29,12 @@ pub fn run(cli: Cli) -> Result<()> {
 }
 
 fn compress(args: CompressArgs) -> Result<()> {
+    if args.settings.strip_gps {
+        bail!(
+            "--strip-gps isn't implemented yet, so densify stopped before doing anything \
+             rather than keep locations you asked to remove. It arrives with phone media support."
+        );
+    }
     if args.out.join(MANIFEST_FILE).exists() {
         bail!(
             "{} already holds a densify job; use `densify resume {}` to continue it, \
@@ -204,8 +210,8 @@ fn compress_video(
                 error: "input changed since the job was created".into(),
             });
         }
-        // Anything already there is a leftover of an interrupted run of this entry.
-        let _ = std::fs::remove_dir_all(&work);
+        // Anything already there is from an interrupted run of this entry:
+        // finished chunks are reused, anything else is overwritten.
         std::fs::create_dir_all(&work)?;
         let plan = match densify_video::plan(tools, &entry.input, settings.mode, &work)? {
             Planned::Skip(reason) => return Ok(EntryStatus::Skipped { reason }),
@@ -225,6 +231,8 @@ fn compress_video(
             vmaf_target: f64::from(settings.vmaf_target),
             preset: settings.preset.unwrap_or(densify_video::DEFAULT_PRESET),
             min_gain: settings.min_gain_for(entry.category),
+            workers: settings.jobs,
+            ..Default::default()
         };
         Ok(
             match plan.run(tools, &tmp, &work, &opts, &mut |p| ticker.update(p))? {

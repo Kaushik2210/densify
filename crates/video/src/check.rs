@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::probe::{Probe, StreamKind, Video};
-use crate::run::{args, capture, ffmpeg, maps};
+use crate::run::{Cancel, args, capture, ffmpeg, maps, read_timeout};
 use crate::{Result, Tools, VideoError};
 
 /// Streams worth hashing: everything except attachments (fonts in Matroska),
@@ -29,7 +29,7 @@ pub(crate) fn stream_hashes(tools: &Tools, file: &Path, streams: &[u32]) -> Resu
         return Ok(Vec::new());
     }
     let mut a = args!["-v", "error", "-nostdin", "-i", file];
-    a.extend(maps(streams));
+    a.extend(maps(0, streams));
     a.extend(args![
         "-c",
         "copy",
@@ -40,7 +40,8 @@ pub(crate) fn stream_hashes(tools: &Tools, file: &Path, streams: &[u32]) -> Resu
         "sha256",
         "-"
     ]);
-    let out = capture(&tools.ffmpeg, a)?;
+    let size = std::fs::metadata(file)?.len();
+    let out = capture(&tools.ffmpeg, a, read_timeout(size))?;
     Ok(String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|l| l.split_once(',').map(|(_, rest)| rest.trim().to_string()))
@@ -115,23 +116,33 @@ pub(crate) fn same_duration(input: &Probe, output: &Probe) -> bool {
     (input.duration - output.duration).abs() <= 0.5
 }
 
-/// Part of the reference to compare against, for samples.
+/// A stretch of a file: a sample, or a chunk's frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Window {
+    /// Seconds from the start of the file.
     pub start: f64,
-    pub len: f64,
+    /// `None` runs to the end.
+    pub len: Option<f64>,
 }
 
 impl Window {
     /// Input options that cut the same frames from any file: ffmpeg decodes
-    /// from the keyframe before `start` and drops frames until `start`.
+    /// from the keyframe before `start`, drops frames until `start`, and stops
+    /// before `start + len`.
     pub(crate) fn input_args(self) -> Vec<OsString> {
-        args![
-            "-ss",
-            format!("{:.3}", self.start),
-            "-t",
-            format!("{:.3}", self.len)
-        ]
+        let mut a = Vec::new();
+        if self.start > 0.0 {
+            a.extend(args!["-ss", format!("{:.6}", self.start)]);
+        }
+        if let Some(len) = self.len {
+            a.extend(args!["-t", format!("{len:.6}")]);
+        }
+        a
+    }
+
+    /// Seconds covered, in a file `duration` long.
+    pub(crate) fn secs(self, duration: f64) -> f64 {
+        self.len.unwrap_or(duration - self.start).max(0.0)
     }
 }
 
@@ -145,6 +156,9 @@ pub(crate) struct VmafRun<'a> {
     pub subsample: u32,
     /// Length of the reference, for progress when there is no window.
     pub duration: f64,
+    /// Threads for libvmaf.
+    pub threads: usize,
+    pub cancel: &'a Cancel,
 }
 
 /// Pooled (mean) VMAF of the first video stream of `distorted` against the
@@ -163,12 +177,12 @@ pub(crate) fn vmaf(
     } else {
         "vmaf_v0.6.1"
     };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let prep = "settb=1/1000,setpts=N,format=yuv420p10le";
     let graph = format!(
         "[0:v:0]{prep}[d];[1:{ref}]{prep}[r];[d][r]libvmaf=model=version={model}:\
          log_fmt=json:log_path=vmaf.json:n_threads={threads}:n_subsample={sub}",
         ref = run.ref_stream,
+        threads = run.threads.max(1),
         sub = run.subsample.max(1),
     );
     let log = run.work.join("vmaf.json");
@@ -194,9 +208,9 @@ pub(crate) fn vmaf(
         "null",
         "null"
     ]);
-    let secs = run.window.map_or(run.duration, |w| w.len);
+    let secs = run.window.map_or(run.duration, |w| w.secs(run.duration));
     let expected = (secs * v.fps).max(1.0);
-    ffmpeg(tools, &a, Some(run.work), &mut |_, frame| {
+    ffmpeg(tools, &a, Some(run.work), run.cancel, &mut |_, frame| {
         on_fraction((f64::from(frame) / expected).min(1.0));
     })?;
     let doc: Value = serde_json::from_slice(&std::fs::read(&log)?)

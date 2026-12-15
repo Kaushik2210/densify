@@ -59,7 +59,8 @@ pub struct SettingsArgs {
     #[arg(long, default_value_t = 95.0, value_parser = ranged_f32(90.0, 98.0))]
     pub vmaf: f32,
 
-    /// Parallel workers (0 = one per CPU).
+    /// Parallel workers: images compressed at once, or video chunks encoded at
+    /// once (0 = one image per CPU; video chunks by CPU count and frame size).
     #[arg(long, short, default_value_t = 0)]
     pub jobs: usize,
 
@@ -76,7 +77,8 @@ pub struct SettingsArgs {
     #[arg(long, value_enum, default_value_t = LivePhotoArg::Compress)]
     pub live_photo: LivePhotoArg,
 
-    /// Remove GPS location from outputs.
+    /// Remove GPS location from outputs. Not implemented yet: densify refuses
+    /// to start rather than keep the locations.
     #[arg(long)]
     pub strip_gps: bool,
 }

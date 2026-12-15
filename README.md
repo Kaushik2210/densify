@@ -3,9 +3,12 @@
 Shrink images and videos — including multi-hour videos and phone camera media — to the
 smallest size that keeps their content. Rust core, web app + CLI. **Work in progress.**
 
-Status: milestone 4 of 8. Images work in the CLI and in the browser (`web/`); video works in
-the CLI. Phone media (HEIC, Live Photos, Motion Photos) arrives in milestone 6; until then
-those files stay pending in a CLI job, and `densify resume` picks them up later.
+Status: milestone 5 of 8. Images work in the CLI and in the browser (`web/`); video works in
+the CLI and through the HTTP server (`densify-server`), whose upload and progress screens in
+the web app arrive in milestone 7. Phone media (HEIC, Live Photos, Motion Photos) arrives in
+milestone 6; until then those files stay pending in a CLI job, and `densify resume` picks
+them up later. `--strip-gps` isn't implemented yet either, so densify refuses to start with
+it rather than keep locations you asked to remove.
 
 ## Guarantees (enforced in `densify-core`)
 
@@ -44,7 +47,7 @@ candidate only).
 
 | Mode | What happens | Check before the output is kept |
 |---|---|---|
-| visual (default) | main video re-encoded to 10-bit AV1 with SVT-AV1 at the highest CRF whose VMAF meets `--vmaf` (default 95); audio, subtitles, chapters and other streams copied untouched | VMAF of the whole output at least the target minus 0.5; copied streams hash identically |
+| visual (default) | main video re-encoded to 10-bit AV1 with SVT-AV1, scene by scene, each at the highest CRF whose VMAF meets `--vmaf` (default 95); audio, subtitles, chapters and other streams copied untouched | every chunk's VMAF at least the target minus 0.5; every frame at its original time; copied streams hash identically |
 | exact | remux only: every stream copied into a fresh container | every stream's packets hash identically (SHA-256) |
 
 In both modes the output must also keep the frame size, rotation, colour description, HDR10
@@ -52,10 +55,37 @@ mastering and light-level metadata, file metadata (creation time, location, came
 duration, or it is rejected. MP4 and MOV become MP4 (ffmpeg can't put AV1 in MOV); Matroska
 stays Matroska.
 
-The CRF comes from a binary search on 3–8 three-second samples spread through the video
-(clips up to 24 s are measured whole). If the samples show the AV1 file can't meet
-`--min-gain`, densify stops there instead of spending hours on the full encode. If the whole
-file then scores lower than the samples promised, it is re-encoded once at a lower CRF.
+How a visual encode runs:
+
+1. **Scene chunks.** ffmpeg's `scdet` finds scene changes on a 320-pixel-wide copy, and the
+   video is cut there into chunks of 15–90 seconds (long scenes are split evenly).
+2. **A CRF per chunk.** Each chunk gets its own CRF: the highest whose VMAF meets the target
+   on one to three three-second samples of it (chunks up to 8 s are measured whole). The
+   search starts from the CRF the other chunks settled on, so most chunks take two or three
+   trial encodes. If the samples show the result can't meet `--min-gain`, densify stops
+   before the long encode.
+3. **Parallel encodes.** Several chunks encode at once (`--jobs`; by default one per 8 cores,
+   or per 16 above 1440p, at most 4). Each finished chunk must have exactly its frames and a
+   VMAF of at least the target minus 0.5, or it is re-encoded up to twice, 3 CRF lower each
+   time.
+4. **A lossless join.** The chunks are concatenated without re-encoding, every frame at its
+   original timestamp, and muxed with the original's other streams; the output's frame
+   times must match the input's to within 2 ms. The reported VMAF is the frame-weighted mean
+   over the chunks.
+
+Progress is saved after every chunk in the job's work folder, so an interrupted encode (a
+crash, Ctrl-C, a server restart) carries on from the chunks already done. Long videos are
+never loaded into memory; ffmpeg streams them from disk, and a stalled ffmpeg is stopped
+after 10 minutes without progress.
+
+Two choices worth knowing:
+
+- **No film-grain synthesis.** SVT-AV1 can strip grain and have the player add statistically
+  similar grain back, which saves a lot on grainy footage. But the synthesized grain isn't
+  the original pixels, so VMAF counts it as error and the quality target couldn't be
+  verified. Grainy video simply gets a lower CRF.
+- **Audio is kept as it is.** Re-encoding to Opus would save little on phone video (the
+  video stream is nearly all of the size) and would make the audio unverifiable.
 
 Left untouched, with a reason in the report: Dolby Vision (its dynamic metadata would be
 lost), interlaced video, 4:2:2 and 4:4:4 video, more than 10 bits per sample, and video that
@@ -63,7 +93,8 @@ is already AV1. Data tracks MP4 can't hold, such as QuickTime timecode, are left
 mode, and the report says so.
 
 Videos are processed one at a time after the images; `--preset` (0–13, default 6) trades
-encoding time for size. Expect a multi-hour 4K video to take hours at the default.
+encoding time for size. Expect a multi-hour 4K video to take hours at the default; it
+resumes where it stopped if interrupted.
 
 Needs `ffmpeg` and `ffprobe` on `PATH`, built with libsvtav1, libvmaf and the streamhash
 muxer (on Windows, the gyan.dev "full" build has all three; densify names anything missing).
@@ -77,13 +108,76 @@ Known limitations:
   milestone 6 will address this.
 - Audio is copied as it is, even uncompressed PCM.
 
+## Server
+
+`densify-server` takes videos over HTTP for the web app: resumable uploads (the
+[tus](https://tus.io) 1.0.0 protocol, for tus-js-client), a job queue that survives restarts,
+and progress as server-sent events. Images never reach it; the web app does them in the
+browser.
+
+| Endpoint | |
+|---|---|
+| `GET /api/info` | version, available modes and this server's limits |
+| `POST /api/uploads`, `HEAD`/`PATCH`/`DELETE /api/uploads/{id}` | tus, with the creation, termination and expiration extensions |
+| `POST /api/jobs` `{"upload_id", "mode": "visual" \| "exact", "vmaf": 90–98, "min_gain": 0–0.9}` | queue a finished upload |
+| `GET /api/jobs/{id}` | status, stage, progress, result |
+| `GET /api/jobs/{id}/events` | the same as `status` events, until the job finishes |
+| `GET /api/jobs/{id}/download` | the result |
+| `DELETE /api/jobs/{id}` | cancel and delete |
+
+A job that was running when the server stopped (shutdown or crash) is queued again on the
+next start and carries on from its finished chunks; its status then reports `resumed`.
+
+Privacy and safety:
+
+- Uploads, inputs and results are stored under random UUIDv4 names, which are also the only
+  way to reach a job. The original file name is kept only to name the download.
+- The input is deleted when its job finishes, the result 15 minutes after it has been
+  downloaded in full, and everything 24 hours after the job finished at the latest. A sweeper
+  runs every minute and also deletes any file the database doesn't know.
+- Logs name routes (`/api/jobs/{id}`), never URLs, and identify jobs by an 8-character prefix
+  of their ID; no file names or metadata are logged.
+- Uploads are checked by their first bytes as soon as those arrive: anything that isn't MP4,
+  MOV, Matroska/WebM or AVI is refused and deleted. A finished upload is probed before it is
+  queued, so unreadable or over-long videos are refused at once.
+- ffmpeg runs with timeouts: probes are bounded, a stalled encode is stopped, and a job has a
+  maximum running time.
+- Requests are rate-limited per client address, JSON bodies are capped at 64 KB, uploads at
+  `MAX_UPLOAD_GB`, and CORS only admits `ALLOWED_ORIGIN`.
+
+Configuration (environment variables):
+
+| Variable | Default | |
+|---|---|---|
+| `BIND` | `0.0.0.0:8080` | |
+| `DATA_DIR` | `./data` | database, uploads, job files |
+| `ALLOWED_ORIGIN` | `http://localhost:3000` | comma-separated origins of the web app |
+| `SELF_HOSTED` | `false` | `true` removes the limits below unless they're set |
+| `MAX_UPLOAD_GB` | 2 | 0 or `unlimited` for none |
+| `MAX_VIDEO_MINUTES` | 30 | |
+| `MAX_STORAGE_GB` | 20 | uploads and results together |
+| `JOB_TIMEOUT_MINUTES` | 360 | |
+| `RETENTION_HOURS` | 24 | at most 24 unless self-hosted |
+| `WORKERS` | 1 | jobs at once (each already uses every core) |
+| `CHUNK_WORKERS` | 0 (auto) | scene chunks per job at once |
+| `PRESET` | 6 | SVT-AV1 preset, 0–13 |
+| `RATE_LIMIT_PER_MINUTE` | 600 | API requests per address; 0 turns it off |
+| `CREATE_LIMIT_PER_HOUR` | 120 | uploads and jobs started per address |
+| `TRUST_PROXY` | `false` | take the client address from `X-Forwarded-For` (only behind a proxy that sets it) |
+| `STATIC_DIR` | | also serve the web app's files |
+| `RUST_LOG` | `info,sqlx=warn` | log filter |
+
+```sh
+SELF_HOSTED=true cargo run --release -p densify-server
+```
+
 ## Web app
 
 `web/` is a Next.js app that runs the same Rust code, compiled to wasm, in Web Workers:
 files never leave the device, and in production the Content-Security-Policy only allows
-requests to the page's own origin. It handles images; video needs the CLI (and, from
-milestone 5, the server). Needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`
-at the version in `Cargo.lock`.
+requests to the page's own origin. It handles images; video needs the CLI or the server
+(whose screens in the web app arrive in milestone 7). Needs the `wasm32-unknown-unknown`
+target and `wasm-bindgen-cli` at the version in `Cargo.lock`.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -103,8 +197,8 @@ cargo run -p densify-cli -- analyze ~/Pictures
 cargo run -p densify-cli -- compress ~/Pictures --out ./densify-out --mode exact
 ```
 
-The video tests generate clips with ffmpeg; without a suitable ffmpeg they pass and say they
-were skipped.
+The video and server tests generate clips with ffmpeg; without a suitable ffmpeg they pass
+and say they were skipped.
 
 On Windows, if the checkout lives under a long path, set `CARGO_TARGET_DIR` to a short
 directory to avoid the linker's path-length limit (LNK1104).

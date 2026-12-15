@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::run::{args, capture};
+use crate::run::{PROBE_TIMEOUT, args, capture};
 use crate::{Result, Tools, VideoError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +96,9 @@ pub struct Probe {
     /// ffprobe's `format_name`, e.g. `mov,mp4,m4a,3gp,3g2,mj2`.
     pub format: String,
     pub duration: f64,
+    /// Where the file's timeline starts, in seconds; ffmpeg's `-ss` and
+    /// timestamps in filters count from here.
+    pub start: f64,
     pub streams: Vec<Stream>,
     /// The main video stream (first video that isn't cover art).
     pub video: Option<Video>,
@@ -245,6 +248,9 @@ pub fn parse(json: &[u8]) -> Result<Probe> {
         duration: s(&format, "duration")
             .and_then(|d| d.parse().ok())
             .unwrap_or(0.0),
+        start: s(&format, "start_time")
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(0.0),
         streams,
         video,
     })
@@ -264,6 +270,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<Probe> {
             "-show_streams",
             path
         ],
+        PROBE_TIMEOUT,
     )?;
     let mut probe = parse(&json)?;
     if let Some(v) = probe.video.as_mut()
@@ -285,6 +292,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<Probe> {
                 "frame_side_data_list",
                 path
             ],
+            PROBE_TIMEOUT,
         )?;
         let doc: Value =
             serde_json::from_slice(&frame).map_err(|e| VideoError::Probe(e.to_string()))?;

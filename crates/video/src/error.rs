@@ -14,6 +14,9 @@ pub enum VideoError {
     Probe(String),
     #[error("verification failed: {0}")]
     Verification(String),
+    /// Stopped through a [`crate::Cancel`] token.
+    #[error("cancelled")]
+    Cancelled,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -41,6 +41,8 @@ impl Ticker {
                     eprintln!("  {}: {}", self.name, self.stage);
                 }
             }
+            // The stage that follows says so.
+            Progress::Resumed { .. } => {}
             Progress::Fraction(f) => {
                 self.fraction = Some(f);
                 if self.tty {

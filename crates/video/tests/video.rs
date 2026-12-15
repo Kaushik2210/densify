@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use densify_core::{Mode, Verification};
-use densify_video::{Options, Outcome, Plan, Planned, Progress, Tools};
+use densify_video::{Cancel, Options, Outcome, Plan, Planned, Progress, Tools, VideoError};
 
 fn tools() -> Option<Tools> {
     let t = Tools::detect().ok()?;
@@ -44,6 +44,7 @@ fn opts(min_gain: f64) -> Options {
         vmaf_target: 95.0,
         preset: 12,
         min_gain,
+        ..Options::default()
     }
 }
 
@@ -370,4 +371,112 @@ fn timecode_tracks_that_mp4_cannot_hold_are_noted() {
     };
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("tmcd"), "{notes:?}");
+}
+
+/// 48 seconds in three distinct 16-second scenes, with audio.
+fn three_scenes(dir: &Path) -> PathBuf {
+    make(
+        dir,
+        "scenes.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=24:d=16",
+            "-f",
+            "lavfi",
+            "-i",
+            "smptehdbars=s=320x180:r=24:d=16",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x180:r=24:d=16",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=330:d=48",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0,format=yuv420p[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "6",
+            "-c:a",
+            "aac",
+        ],
+    )
+}
+
+#[test]
+fn scene_chunks_encode_separately_and_resume_after_an_interruption() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no suitable ffmpeg");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = three_scenes(dir.path());
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let plan = ready(plan(&tools, &input, Mode::Visual, &work));
+    let out = dir.path().join("scenes.out.densify-tmp");
+
+    // First attempt: stopped once the first chunk is encoded, as if the
+    // machine went down.
+    let first = Options {
+        workers: 1,
+        ..opts(0.0)
+    };
+    let cancel = first.cancel.clone();
+    let mut encoding = false;
+    let result = plan.run(&tools, &out, &work, &first, &mut |p| match p {
+        Progress::Stage(s) => encoding = s.starts_with("encoding AV1"),
+        Progress::Fraction(f) if encoding && f > 0.34 => cancel.cancel(),
+        Progress::Fraction(_) | Progress::Resumed { .. } => {}
+    });
+    assert!(matches!(result, Err(VideoError::Cancelled)), "{result:?}");
+    assert!(!out.exists());
+
+    // Second attempt carries on from the saved chunks.
+    let second = Options {
+        workers: 2,
+        cancel: Cancel::new(),
+        ..opts(0.0)
+    };
+    let (outcome, seen) = run(&tools, &plan, &out, &work, &second);
+    let resumed = seen.iter().find_map(|p| match p {
+        Progress::Stage(s) if s.starts_with("resuming") => Some(s.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        resumed.as_deref(),
+        Some("resuming: 1 of 3 chunks already encoded")
+    );
+    assert!(seen.contains(&Progress::Resumed { done: 1, total: 3 }));
+    let Outcome::Done {
+        verification,
+        notes,
+        ..
+    } = outcome
+    else {
+        panic!("expected an output, got {outcome:?}");
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("encoded as 3 scene chunks")),
+        "{notes:?}"
+    );
+    let Verification::Vmaf { score, target } = verification else {
+        panic!("expected VMAF, got {verification:?}");
+    };
+    assert!(score >= target - 0.5, "VMAF {score}");
+    let probe = densify_video::probe(&tools, &out).unwrap();
+    assert!((probe.duration - 48.0).abs() < 0.1, "{}", probe.duration);
+    assert_eq!(probe.streams[1].codec, "aac");
 }
