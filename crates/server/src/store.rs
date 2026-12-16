@@ -52,6 +52,8 @@ pub struct JobRow {
     pub pair_name: Option<String>,
     /// JSON: `Vec<crate::hub::ExtraOutput>`.
     pub extra_outputs: String,
+    /// JSON: `Vec<crate::hub::Frame>`.
+    pub frames: String,
 }
 
 /// How a job ended.
@@ -66,6 +68,8 @@ pub struct Finish<'a> {
     pub expires_at: i64,
     /// JSON: `Vec<crate::hub::ExtraOutput>`.
     pub extra_outputs: String,
+    /// JSON: `Vec<crate::hub::Frame>`.
+    pub frames: String,
 }
 
 impl Store {
@@ -177,7 +181,8 @@ impl Store {
     pub async fn finish(&self, id: Uuid, f: &Finish<'_>) -> sqlx::Result<bool> {
         let r = sqlx::query(
             "UPDATE jobs SET status = ?, output_size = ?, output_ext = ?, verification = ?, \
-             notes = ?, message = ?, finished_at = ?, expires_at = ?, extra_outputs = ? \
+             notes = ?, message = ?, finished_at = ?, expires_at = ?, extra_outputs = ?, \
+             frames = ? \
              WHERE id = ? AND status = 'running'",
         )
         .bind(f.status)
@@ -189,6 +194,7 @@ impl Store {
         .bind(f.finished_at)
         .bind(f.expires_at)
         .bind(&f.extra_outputs)
+        .bind(&f.frames)
         .bind(id.to_string())
         .execute(&self.pool)
         .await?;
@@ -299,6 +305,7 @@ mod tests {
             options: "{}".into(),
             pair_name: None,
             extra_outputs: "[]".into(),
+            frames: "[]".into(),
         }
     }
 
@@ -313,6 +320,7 @@ mod tests {
             finished_at: 5,
             expires_at,
             extra_outputs: "[]".into(),
+            frames: "[]".into(),
         }
     }
 

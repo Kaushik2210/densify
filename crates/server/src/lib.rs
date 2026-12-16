@@ -10,12 +10,14 @@
 mod api;
 pub mod config;
 mod error;
+mod frames;
 mod hub;
 mod store;
 mod sweep;
 mod tus;
 mod util;
 mod worker;
+mod zip;
 
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
@@ -91,6 +93,11 @@ impl Dirs {
     /// A Live Photo's video, next to its still (`input`).
     fn pair_input(&self, id: Uuid) -> PathBuf {
         self.job(id).join("input-video")
+    }
+
+    /// Before/after comparison images (see [`frames`]).
+    fn frames(&self, id: Uuid) -> PathBuf {
+        self.job(id).join("frames")
     }
 
     /// Result `n` (1 and up) after the first.
@@ -327,6 +334,8 @@ fn router(state: &AppState) -> Result<(Router, Vec<JoinHandle<()>>)> {
         .route("/api/jobs/{id}/events", get(api::events))
         .route("/api/jobs/{id}/download", get(api::download))
         .route("/api/jobs/{id}/download/{n}", get(api::download_nth))
+        .route("/api/jobs/{id}/frames/{n}/{side}", get(api::frame))
+        .route("/api/zip", post(api::zip))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(uploads);
     if let Some(layer) = general {

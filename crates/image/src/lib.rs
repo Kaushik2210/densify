@@ -11,12 +11,14 @@
 
 mod decode;
 mod error;
+pub mod estimate;
 mod exact;
 pub mod exif;
 pub mod icc;
 pub mod jpeg;
 mod jxl;
 mod meta;
+pub mod preview;
 mod score;
 mod visual;
 pub mod xmp;

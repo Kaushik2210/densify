@@ -1,13 +1,14 @@
-// A small pool of compression workers. Files are read only when a worker is
-// free, so dropping thousands of photos doesn't load them all into memory.
-import type { JobResult, Settings, WorkerMessage } from "./protocol";
+// A small pool of codec workers. Files are read only when a worker is free,
+// so dropping thousands of photos doesn't load them all into memory.
+import type { JobResult, Task, WorkerMessage } from "./protocol";
 
 export type CodecState = "idle" | "loading" | "ready" | "failed";
 
-interface Pending {
+/** Work for a worker: a file, and how to turn its bytes into a task. */
+export interface Pending {
   id: number;
   file: Blob;
-  settings: Settings;
+  make: (bytes: ArrayBuffer) => Task;
 }
 
 interface Slot {
@@ -32,8 +33,10 @@ export class Pool {
     return Math.max(1, Math.min(4, cores - 1));
   }
 
-  add(id: number, file: Blob, settings: Settings) {
-    this.queue.push({ id, file, settings });
+  /** Queue work; `first` puts it ahead of everything waiting (previews). */
+  add(p: Pending, first = false) {
+    if (first) this.queue.unshift(p);
+    else this.queue.push(p);
     if (this.slots.length === 0) {
       this.onState("loading");
       for (let i = 0; i < this.size; i++) this.slots.push(this.spawn());
@@ -41,17 +44,11 @@ export class Pool {
     this.pump();
   }
 
-  /** Drops queued jobs (running ones finish). Returns the ids dropped. */
-  cancelQueued(): number[] {
-    const ids = this.queue.map((p) => p.id);
-    this.queue = [];
-    return ids;
-  }
-
-  remove(id: number): boolean {
-    const before = this.queue.length;
-    this.queue = this.queue.filter((p) => p.id !== id);
-    return this.queue.length !== before;
+  /** Drops queued work (running work finishes) that `which` picks, or all of it. Returns the ids dropped. */
+  cancelQueued(which: (id: number) => boolean = () => true): number[] {
+    const dropped = this.queue.filter((p) => which(p.id)).map((p) => p.id);
+    this.queue = this.queue.filter((p) => !which(p.id));
+    return dropped;
   }
 
   dispose() {
@@ -89,7 +86,7 @@ export class Pool {
 
   private crash(slot: Slot, reason: string, respawn = true) {
     if (slot.busy !== null) {
-      this.onResult({ id: slot.busy, status: "failed", reason, ms: 0 });
+      this.onResult({ id: slot.busy, status: "failed", reason, ms: 0, crashed: true });
       slot.busy = null;
     }
     if (respawn) this.replace(slot);
@@ -115,7 +112,7 @@ export class Pool {
       slot.busy = next.id;
       this.onStart(next.id);
       next.file.arrayBuffer().then(
-        (bytes) => slot.worker.postMessage({ id: next.id, bytes, settings: next.settings }, [bytes]),
+        (bytes) => slot.worker.postMessage(next.make(bytes), [bytes]),
         (e: unknown) => {
           slot.busy = null;
           this.onResult({ id: next.id, status: "failed", reason: `Could not read the file: ${String(e)}`, ms: 0 });

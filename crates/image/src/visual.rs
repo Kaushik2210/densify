@@ -74,21 +74,7 @@ fn lossy_candidate(
     effort: u8,
     notes: Vec<String>,
 ) -> Result<Compressed> {
-    if px.width < MIN_DIM || px.height < MIN_DIM {
-        return Err(ImageError::Unsupported("too small to measure".into()));
-    }
-    // The encoder converts to XYB from the pixels' own primaries, so it must
-    // know them: untagged and sRGB pixels, or Display P3 (phones). Anything
-    // else would come out with shifted colours.
-    let space = match px.icc.as_deref() {
-        None => Space::Srgb,
-        Some(icc) => crate::icc::identify(icc).ok_or_else(|| {
-            ImageError::Unsupported(
-                "its colour profile isn't sRGB or Display P3, so lossy encoding would shift colours"
-                    .into(),
-            )
-        })?,
-    };
+    let space = lossy_space(px)?;
     let data = encode_lossy(px, distance, effort, space)?;
     let score = score_output(px, &data, space)?;
     Ok(Compressed {
@@ -99,7 +85,31 @@ fn lossy_candidate(
     })
 }
 
-fn encode_lossy(px: &Pixels, distance: f32, effort: u8, space: Space) -> Result<Vec<u8>> {
+/// The colour space lossy encoding works in, or why it can't be used.
+pub(crate) fn lossy_space(px: &Pixels) -> Result<Space> {
+    if px.width < MIN_DIM || px.height < MIN_DIM {
+        return Err(ImageError::Unsupported("too small to measure".into()));
+    }
+    // The encoder converts to XYB from the pixels' own primaries, so it must
+    // know them: untagged and sRGB pixels, or Display P3 (phones). Anything
+    // else would come out with shifted colours.
+    match px.icc.as_deref() {
+        None => Ok(Space::Srgb),
+        Some(icc) => crate::icc::identify(icc).ok_or_else(|| {
+            ImageError::Unsupported(
+                "its colour profile isn't sRGB or Display P3, so lossy encoding would shift colours"
+                    .into(),
+            )
+        }),
+    }
+}
+
+pub(crate) fn encode_lossy(
+    px: &Pixels,
+    distance: f32,
+    effort: u8,
+    space: Space,
+) -> Result<Vec<u8>> {
     let meta = metadata(px);
     let config = LossyConfig::new(distance).with_effort(effort);
     let encoded = if space == Space::DisplayP3 && px.channels >= 3 {

@@ -51,6 +51,13 @@ pub enum Category {
     Unsupported,
 }
 
+impl Category {
+    /// Video files, Dolby Vision included.
+    pub fn is_video(self) -> bool {
+        matches!(self, Category::Video | Category::DolbyVision)
+    }
+}
+
 impl MediaKind {
     /// Identify a file from its first bytes (ideally [`SNIFF_LEN`] of them).
     pub fn detect(head: &[u8]) -> Self {

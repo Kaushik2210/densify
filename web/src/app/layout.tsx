@@ -1,10 +1,11 @@
 import type { Metadata, Viewport } from "next";
+import { SiteHeader } from "@/components/SiteHeader";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "densify — shrink photos on your own device",
+  title: "densify — smaller photos and videos, same content",
   description:
-    "Open-source image compressor. JPEG XL in exact (lossless, restorable) or visual mode, verified, running entirely in your browser.",
+    "Open-source media compressor. Photos are compressed to JPEG XL in your browser; video and phone media on a server you run. Every result is verified.",
 };
 
 export const viewport: Viewport = {
@@ -22,11 +23,22 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className="min-h-dvh antialiased">
         <a
           href="#main"
-          className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-surface focus:px-4 focus:py-2"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-surface focus:px-4 focus:py-2"
         >
-          Skip to compressor
+          Skip to content
         </a>
-        {children}
+        <div className="mx-auto flex min-h-dvh max-w-5xl flex-col px-4 sm:px-6">
+          <SiteHeader />
+          <main id="main" tabIndex={-1} className="flex-1 py-6 focus:outline-none">
+            {children}
+          </main>
+          <footer className="flex flex-wrap justify-between gap-2 border-t border-border py-5 text-sm text-muted">
+            <span>Open source, AGPL-3.0. Every output is decoded and checked before you get it.</span>
+            <span>
+              Whole libraries: the <code className="font-mono">densify</code> CLI.
+            </span>
+          </footer>
+        </div>
       </body>
     </html>
   );

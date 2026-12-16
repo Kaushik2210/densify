@@ -28,48 +28,74 @@ pub fn classify(manifest: &mut Manifest) -> usize {
             e.category = c;
         }
     }
-    let is_still = |e: &Entry| {
-        matches!(
-            (e.kind, e.category),
-            (MediaKind::Jpeg, Category::Photo) | (MediaKind::Heic, Category::Heic)
-        )
-    };
-    let is_video = |e: &Entry| {
-        e.kind == MediaKind::Mov && matches!(e.category, Category::Video | Category::DolbyVision)
-    };
-    if !manifest.entries.iter().any(is_video) || !manifest.entries.iter().any(is_still) {
-        return 0;
-    }
-    let ids: Vec<usize> = manifest
+    let files: Vec<(String, MediaKind, Category, &Path)> = manifest
         .entries
         .iter()
-        .filter(|e| is_still(e) || is_video(e))
-        .map(|e| e.id)
-        .collect();
-    let candidates: Vec<Candidate> = ids
-        .iter()
-        .map(|&i| {
-            let e = &manifest.entries[i];
-            Candidate {
-                name: e.layout.to_string_lossy().into_owned(),
-                role: if is_video(e) {
-                    Role::Video
-                } else {
-                    Role::Still
-                },
-                content_id: content_identifier_file(&e.input, e.kind),
-            }
+        .map(|e| {
+            (
+                e.layout.to_string_lossy().into_owned(),
+                e.kind,
+                e.category,
+                e.input.as_path(),
+            )
         })
         .collect();
-    let pairs = live::pair(&candidates);
-    for p in &pairs {
-        let (s, v) = (ids[p.still], ids[p.video]);
+    let pairs = live_pairs(&files);
+    for &(s, v) in &pairs {
         for (a, b) in [(s, v), (v, s)] {
             manifest.entries[a].category = Category::LivePhoto;
             manifest.entries[a].partner = Some(b);
         }
     }
     pairs.len()
+}
+
+/// Live Photo pairs (still, video) among files given by name (their path
+/// inside the input), format, category and path.
+pub fn live_pairs(files: &[(String, MediaKind, Category, &Path)]) -> Vec<(usize, usize)> {
+    let is_still = |(_, kind, cat, _): &(String, MediaKind, Category, &Path)| {
+        matches!(
+            (kind, cat),
+            (MediaKind::Jpeg, Category::Photo) | (MediaKind::Heic, Category::Heic)
+        )
+    };
+    let is_video = |(_, kind, cat, _): &(String, MediaKind, Category, &Path)| {
+        *kind == MediaKind::Mov && matches!(cat, Category::Video | Category::DolbyVision)
+    };
+    if !files.iter().any(is_video) || !files.iter().any(is_still) {
+        return Vec::new();
+    }
+    let ids: Vec<usize> = (0..files.len())
+        .filter(|&i| is_still(&files[i]) || is_video(&files[i]))
+        .collect();
+    let candidates: Vec<Candidate> = ids
+        .iter()
+        .map(|&i| {
+            let f = &files[i];
+            Candidate {
+                name: f.0.clone(),
+                role: if is_video(f) {
+                    Role::Video
+                } else {
+                    Role::Still
+                },
+                content_id: content_identifier_file(f.3, f.1),
+            }
+        })
+        .collect();
+    live::pair(&candidates)
+        .iter()
+        .map(|p| (ids[p.still], ids[p.video]))
+        .collect()
+}
+
+/// What the analyze step estimates with, for these settings.
+pub fn estimate_settings(settings: &JobSettings) -> densify_phone::estimate::Settings {
+    densify_phone::estimate::Settings {
+        image: image_options(settings),
+        motion_photo: settings.motion_photo,
+        dolby_vision: settings.dolby_vision,
+    }
 }
 
 pub fn plan_options(settings: &JobSettings) -> densify_video::PlanOptions {

@@ -1,8 +1,9 @@
 /// <reference lib="webworker" />
-// Runs densify's Rust core (compiled to wasm) off the main thread. One job at a
-// time; the pool runs several workers for parallelism.
-import init, { classify, compress, isWorthKeeping, restoreJpeg } from "../wasm/densify_wasm.js";
-import type { Job, JobResult, Verification, WorkerMessage } from "../lib/protocol";
+// Runs densify's Rust core (compiled to wasm) off the main thread: compressing
+// photos, estimating sizes for the analyze step, and decoding JPEG XL for the
+// comparison slider. One task at a time; the pool runs several workers.
+import init, { classify, compress, decodePreview, estimate, isWorthKeeping, restoreJpeg } from "../wasm/densify_wasm.js";
+import type { Basis, JobResult, Task, Verification, WorkerMessage } from "../lib/protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => scope.postMessage(m, transfer);
@@ -26,9 +27,11 @@ const SKIP: Record<string, string> = {
   unsupported: "Not an image format densify understands",
 };
 
-function run(job: Job, start: number): JobResult {
-  const input = new Uint8Array(job.bytes);
-  const ms = () => performance.now() - start;
+/** Estimates use at most this effort: a little pessimistic, much quicker. */
+const ESTIMATE_EFFORT = 5;
+
+function compressOrRestore(task: Extract<Task, { task: "compress" }>, ms: () => number): JobResult {
+  const input = new Uint8Array(task.bytes);
   // The whole file: a Motion Photo starts like any JPEG.
   const category = classify(input);
 
@@ -36,63 +39,120 @@ function run(job: Job, start: number): JobResult {
     try {
       const restored = restoreJpeg(input);
       const bytes = restored.takeBytes();
+      const hashVerified = restored.hashVerified;
+      restored.free();
       return {
-        id: job.id,
+        id: task.id,
         status: "done",
         data: bytes.buffer as ArrayBuffer,
         ext: "jpg",
         method: "restore",
         verification: "restored",
-        hashVerified: restored.hashVerified,
+        hashVerified,
         ms: ms(),
       };
     } catch (e) {
       const reason = String(e instanceof Error ? e.message : e);
       const notJpeg = /not made from a JPEG/i.test(reason);
-      return { id: job.id, status: notJpeg ? "skipped" : "failed", reason, ms: ms() };
+      return { id: task.id, status: notJpeg ? "skipped" : "failed", reason, ms: ms() };
     }
   }
   if (category !== "photo") {
-    return { id: job.id, status: "skipped", reason: SKIP[category] ?? SKIP.unsupported, ms: ms() };
+    return { id: task.id, status: "skipped", reason: SKIP[category] ?? SKIP.unsupported, category, ms: ms() };
   }
 
-  const { mode, distance, effort, minGain, stripGps } = job.settings;
+  const { mode, distance, effort, minGain, stripGps } = task.settings;
   const out = compress(input, mode === "exact", distance, effort, stripGps);
   if (out.status !== "done") {
-    return { id: job.id, status: out.status as "skipped" | "failed", reason: out.reason, ms: ms() };
+    const result = { id: task.id, status: out.status as "skipped" | "failed", reason: out.reason, ms: ms() };
+    out.free();
+    return result;
   }
   const data = out.takeData();
-  if (!isWorthKeeping(input.length, data.length, minGain)) {
-    return { id: job.id, status: "nogain", outputSize: data.length, ms: ms() };
-  }
-  return {
-    id: job.id,
-    status: "done",
-    data: data.buffer as ArrayBuffer,
-    ext: "jxl",
-    method: out.method,
-    verification: out.verification as Verification,
-    score: out.score ?? undefined,
-    ms: ms(),
-  };
+  const result: JobResult = isWorthKeeping(input.length, data.length, minGain)
+    ? {
+        id: task.id,
+        status: "done",
+        data: data.buffer as ArrayBuffer,
+        ext: "jxl",
+        method: out.method,
+        verification: out.verification as Verification,
+        score: out.score ?? undefined,
+        ms: ms(),
+      }
+    : { id: task.id, status: "nogain", outputSize: data.length, ms: ms() };
+  out.free();
+  return result;
 }
 
-scope.onmessage = async (event: MessageEvent<Job>) => {
+function run(task: Task, start: number): JobResult {
+  const ms = () => performance.now() - start;
+  switch (task.task) {
+    case "compress":
+      return compressOrRestore(task, ms);
+    case "estimate": {
+      const s = task.settings;
+      const e = estimate(
+        new Uint8Array(task.bytes),
+        s.mode === "exact",
+        s.distance,
+        Math.min(s.effort, ESTIMATE_EFFORT),
+        s.motionPhoto === "split",
+        s.dolbyVision === "base-layer",
+      );
+      const result: JobResult = {
+        id: task.id,
+        status: "estimate",
+        gen: task.gen,
+        category: e.category,
+        low: e.low,
+        high: e.high,
+        basis: e.basis as Basis,
+        note: e.note,
+        ms: ms(),
+      };
+      e.free();
+      return result;
+    }
+    case "preview": {
+      const p = decodePreview(new Uint8Array(task.bytes));
+      const rgba = p.takeRgba();
+      const result: JobResult = {
+        id: task.id,
+        status: "preview",
+        width: p.width,
+        height: p.height,
+        rgba: rgba.buffer as ArrayBuffer,
+        ms: ms(),
+      };
+      p.free();
+      return result;
+    }
+  }
+}
+
+function transferables(r: JobResult): Transferable[] {
+  if (r.status === "done") return [r.data];
+  if (r.status === "preview") return [r.rgba];
+  return [];
+}
+
+scope.onmessage = async (event: MessageEvent<Task>) => {
   await ready;
-  const job = event.data;
+  const task = event.data;
   const start = performance.now();
   let result: JobResult;
   try {
-    result = run(job, start);
+    result = run(task, start);
   } catch (e) {
     // A Rust panic aborts the wasm instance; the pool replaces this worker.
     result = {
-      id: job.id,
+      id: task.id,
       status: "failed",
       reason: `The codec stopped on this file (${String(e instanceof Error ? e.message : e)}). The original is untouched.`,
       ms: performance.now() - start,
       crashed: true,
     };
   }
-  post({ type: "result", result }, result.status === "done" ? [result.data] : []);
+  post({ type: "result", result }, transferables(result));
 };

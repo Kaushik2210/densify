@@ -1,107 +1,59 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { zipSync } from "fflate";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { type Item, isWaiting, outcome, plan, summarize, totals } from "@/lib/batch";
 import type { Picked } from "@/lib/collect";
-import { formatBytes, formatSaved, outputName } from "@/lib/format";
-import { findLivePhotos } from "@/lib/live";
-import { Pool, type CodecState } from "@/lib/pool";
-import type { JobResult, Settings } from "@/lib/protocol";
-import { Controls } from "./Controls";
+import { getBatch, type View } from "@/lib/engine";
+import { baseName, formatBytes, formatSaved } from "@/lib/format";
+import { CATEGORY_ORDER, SERVER_CATEGORIES } from "@/lib/media";
+import type { Settings } from "@/lib/protocol";
+import { useFocusAfter } from "@/lib/focus";
+import { SERVER, type ServerInfo, serverInfo } from "@/lib/server";
+import { Analysis } from "./Analysis";
+import { Compare, type CompareSource } from "./Compare";
 import { DropZone } from "./DropZone";
+import { FileList } from "./FileList";
 import { DownloadIcon, Spinner } from "./Icons";
-import { ResultList, type Item } from "./ResultList";
+import { SettingsPanel } from "./Settings";
 
-const DEFAULTS: Settings = { mode: "visual", distance: 1.0, effort: 5, minGain: 0, stripGps: false };
+const EMPTY: View = { items: [], detecting: 0, codec: { state: "idle" } };
 
-function modeLabel(s: Settings) {
-  return s.mode === "exact" ? "exact" : `visual d${s.distance.toFixed(1)}`;
-}
-
-function save(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name.split("/").pop() ?? name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
+const button =
+  "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-md border border-border-strong bg-surface px-4 text-sm font-medium hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-50";
+const primary =
+  "inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-accent-fg hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50";
 
 export function Compressor() {
-  const [settings, setSettings] = useState<Settings>(DEFAULTS);
-  const [items, setItems] = useState<Item[]>([]);
-  const [codec, setCodec] = useState<{ state: CodecState; reason?: string }>({ state: "idle" });
+  const batch = useMemo(() => getBatch("compress"), []);
+  const [view, setView] = useState<View>(EMPTY);
+  const [settings, setSettings] = useState<Settings>(() => batch.getSettings());
+  const [server, setServer] = useState<ServerInfo | null | undefined>(undefined);
+  const [host, setHost] = useState("");
+  const [compare, setCompare] = useState<CompareSource | null>(null);
   const [zipping, setZipping] = useState(false);
-  const pool = useRef<Pool | null>(null);
-  const nextId = useRef(1);
-  const taken = useRef(new Set<string>());
+  const [notice, setNotice] = useState("");
 
-  const onResult = useCallback((r: JobResult) => {
-    setItems((list) =>
-      list.map((it) => {
-        if (it.id !== r.id) return it;
-        if (r.status === "done") {
-          const outName = outputName(it.path, r.ext, taken.current);
-          taken.current.add(outName);
-          return {
-            ...it,
-            status: "done",
-            output: new Blob([r.data], { type: r.ext === "jpg" ? "image/jpeg" : "image/jxl" }),
-            outName,
-            outputSize: r.data.byteLength,
-            method: r.method,
-            verification: r.verification,
-            score: r.score,
-            hashVerified: r.hashVerified,
-            ms: r.ms,
-          };
-        }
-        if (r.status === "nogain") return { ...it, status: "nogain", outputSize: r.outputSize, ms: r.ms };
-        return { ...it, status: r.status, reason: r.reason, ms: r.ms };
-      }),
-    );
-  }, []);
+  useEffect(() => batch.attach(setView), [batch]);
 
-  const getPool = useCallback(() => {
-    pool.current ??= new Pool(
-      Pool.defaultSize(),
-      onResult,
-      (id) => setItems((list) => list.map((it) => (it.id === id ? { ...it, status: "working" } : it))),
-      (state, reason) => setCodec({ state, reason }),
-    );
-    return pool.current;
-  }, [onResult]);
+  const [checking, setChecking] = useState(false);
+  const check = useCallback(async () => {
+    setChecking(true);
+    const info = await serverInfo();
+    setChecking(false);
+    setServer(info);
+    batch.setServer(info);
+  }, [batch]);
 
-  useEffect(() => () => pool.current?.dispose(), []);
+  useEffect(() => {
+    setHost(SERVER ? new URL(SERVER).host : window.location.host);
+    void check();
+  }, [check]);
 
-  const add = useCallback(
-    async (picked: Picked[]) => {
-      if (picked.length === 0) return;
-      const s = settings;
-      const added: Item[] = picked.map(({ file, path }) => ({
-        id: nextId.current++,
-        path,
-        file,
-        size: file.size,
-        status: "queued",
-        modeLabel: modeLabel(s),
-      }));
-      setItems((list) => [...list, ...added]);
-      // A Live Photo's still and video stay together: neither is compressed
-      // on its own here.
-      const pairs = await findLivePhotos(picked);
-      if (pairs.size > 0) {
-        const reason = (i: number) =>
-          `Live Photo with ${picked[pairs.get(i)!].path.split("/").pop()}: processed as a pair by the densify server or CLI, so the two stay linked`;
-        const paired = new Map([...pairs.keys()].map((i) => [added[i].id, reason(i)]));
-        setItems((list) =>
-          list.map((it) => (paired.has(it.id) ? { ...it, status: "skipped", reason: paired.get(it.id) } : it)),
-        );
-      }
-      const p = getPool();
-      added.forEach((it, i) => pairs.has(i) || p.add(it.id, it.file, s));
-    },
-    [settings, getPool],
-  );
+  const changeSettings = (s: Settings) => {
+    setSettings(s);
+    batch.setSettings(s);
+  };
+
+  const add = useCallback((picked: Picked[]) => void batch.add(picked), [batch]);
 
   // Paste images from the clipboard.
   useEffect(() => {
@@ -113,73 +65,72 @@ export function Compressor() {
     return () => window.removeEventListener("paste", onPaste);
   }, [add]);
 
-  const stats = useMemo(() => {
-    const by = (s: Item["status"]) => items.filter((i) => i.status === s);
-    const done = by("done").filter((i) => i.verification !== "restored");
-    const pending = items.filter((i) => i.status === "queued" || i.status === "working").length;
-    const inBytes = done.reduce((a, i) => a + i.size, 0);
-    const outBytes = done.reduce((a, i) => a + (i.outputSize ?? 0), 0);
-    return {
-      pending,
-      done: by("done").length,
-      kept: by("nogain").length + by("skipped").length + by("failed").length,
-      failed: by("failed").length,
-      inBytes,
-      outBytes,
-    };
-  }, [items]);
+  const { items, detecting, codec } = view;
+  const rows = useMemo(() => summarize(items, CATEGORY_ORDER), [items]);
+  const total = useMemo(() => totals(rows), [rows]);
+  const waiting = useMemo(() => plan(items), [items]);
+  const o = useMemo(() => outcome(items), [items]);
 
-  // Warn before leaving mid-batch.
-  useEffect(() => {
-    if (stats.pending === 0) return;
-    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [stats.pending]);
+  const focusOn = useFocusAfter(o.started, items.length);
+  const start = useCallback(() => {
+    batch.start();
+    focusOn("#results-heading");
+  }, [batch, focusOn]);
+  const clear = useCallback(() => {
+    batch.clear();
+    focusOn("[data-drop-primary]");
+  }, [batch, focusOn]);
+  const done = (where: Item["where"]) => items.filter((it) => it.status === "done" && it.where === where).length;
+  const deviceDone = done("device");
+  const serverDone = done("server");
+  const usesServer = items.some((it) => it.where === "server");
+  const noServer =
+    server === null && items.some((it) => isWaiting(it.status) && it.category && SERVER_CATEGORIES.has(it.category));
 
-  const stop = () => {
-    const ids = new Set(pool.current?.cancelQueued() ?? []);
-    setItems((list) => list.map((it) => (ids.has(it.id) ? { ...it, status: "cancelled" } : it)));
-  };
-
-  const clear = () => {
-    pool.current?.dispose();
-    pool.current = null;
-    taken.current.clear();
-    setItems([]);
-    setCodec({ state: "idle" });
-  };
-
-  const downloadAll = async () => {
-    setZipping(true);
-    try {
-      const files: Record<string, [Uint8Array, { level: 0 }]> = {};
-      for (const it of items) {
-        if (it.status === "done" && it.output && it.outName) {
-          files[it.outName] = [new Uint8Array(await it.output.arrayBuffer()), { level: 0 }];
-        }
+  const onCompare = useCallback(
+    (it: Item) => {
+      const out = it.outputs?.[0];
+      const name = baseName(it.path);
+      if (it.where === "device" && out?.blob) {
+        setCompare({ kind: "image", name, original: it.file, result: out.blob, decode: (b) => batch.decode(b) });
+      } else if (it.frames?.length) {
+        setCompare({
+          kind: "frames",
+          name,
+          video: it.category !== "heic",
+          frames: it.frames,
+          before: it.size,
+          after: it.outputSize ?? 0,
+        });
       }
-      const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
-      save(new Blob([zipSync(files)], { type: "application/zip" }), `densify-${stamp}.zip`);
+    },
+    [batch],
+  );
+  const onDownload = useCallback((it: Item, n: number) => batch.download(it, n), [batch]);
+
+  const zipDevice = async () => {
+    setZipping(true);
+    setNotice("");
+    try {
+      await batch.zipDevice();
+    } catch (e) {
+      setNotice(`The ZIP couldn't be saved: ${String(e instanceof Error ? e.message : e)}`);
     } finally {
       setZipping(false);
     }
   };
 
-  const total = items.length;
-  const finished = total > 0 && stats.pending === 0;
+  const finished = o.started > 0 && o.running === 0 && waiting.waiting === 0;
   const live = finished
-    ? `Finished ${total} ${total === 1 ? "file" : "files"}: ${stats.done} compressed, ${stats.kept} kept as originals.`
+    ? `Finished: ${o.done} compressed${o.restored ? `, ${o.restored} restored` : ""}, ${o.kept} kept as ${o.kept === 1 ? "it was" : "they were"}${o.failed ? `, ${o.failed} failed` : ""}.`
     : "";
+  const hours = server?.retention_hours;
 
   return (
     <div className="space-y-6">
-      <Controls settings={settings} onChange={setSettings} />
-      {total > 0 && items.some((i) => i.modeLabel !== modeLabel(settings)) && (
-        <p className="text-sm text-muted">New settings apply to files you add next.</p>
-      )}
+      <SettingsPanel settings={settings} onChange={changeSettings} />
 
-      <DropZone onFiles={add} compact={total > 0} />
+      <DropZone onFiles={add} compact={items.length > 0} />
 
       {codec.state === "loading" && (
         <p role="status" className="flex items-center gap-2 text-sm text-muted">
@@ -190,77 +141,131 @@ export function Compressor() {
         <div role="alert" className="rounded-lg border border-danger/40 bg-danger-soft p-4 text-sm">
           <p className="font-medium text-danger">The codec couldn&apos;t start in this browser.</p>
           <p className="mt-1 text-muted">{codec.reason}</p>
-          <button
-            type="button"
-            onClick={clear}
-            className="mt-3 inline-flex min-h-11 cursor-pointer items-center rounded-md border border-border-strong bg-surface px-4 font-medium hover:bg-surface-2"
-          >
+          <button type="button" onClick={clear} className={`${button} mt-3`}>
             Reset and try again
           </button>
         </div>
       )}
 
-      {total > 0 && (
+      {noServer && (
+        <div className="rounded-lg border border-warn/40 bg-warn-soft p-4 text-sm">
+          <p className="font-medium">Video and phone media need the densify server</p>
+          <p className="mt-1 text-muted">
+            Browsers can&apos;t encode AV1 to a VMAF target or decode HEVC, so these files go to a densify server you run.
+            None answered at <span className="font-mono">{host}</span>. Start one with{" "}
+            <code className="font-mono text-text">docker compose up</code>, or use the CLI:{" "}
+            <code className="font-mono text-text">densify compress ./DCIM</code>. Photos still work here.
+          </p>
+          <button type="button" onClick={check} disabled={checking} className={`${button} mt-3`}>
+            {checking && <Spinner />}
+            Check again
+          </button>
+        </div>
+      )}
+
+      {waiting.waiting > 0 && (
+        <Analysis
+          rows={rows}
+          total={total}
+          plan={waiting}
+          detecting={detecting > 0}
+          serverHost={host}
+          onStart={start}
+          onClear={clear}
+        />
+      )}
+
+      {o.started > 0 && (
         <section aria-labelledby="results-heading" className="space-y-3">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-              <h2 id="results-heading" className="text-base font-semibold">
-                {finished ? "Results" : `Working… ${total - stats.pending} of ${total}`}
+              <h2 id="results-heading" tabIndex={-1} className="text-base font-semibold">
+                {o.running > 0 ? `Working… ${o.started - o.running} of ${o.started} finished` : "Results"}
               </h2>
-              <p className="tabular font-mono text-sm text-muted">
-                {formatBytes(stats.inBytes)} → {formatBytes(stats.outBytes)}
-                {stats.inBytes > 0 && (
-                  <>
-                    {" "}
-                    · saved <span className="font-semibold text-accent">{formatBytes(stats.inBytes - stats.outBytes)}</span> (
-                    {formatSaved(stats.inBytes, stats.outBytes)})
-                  </>
-                )}
+              {o.done > 0 && (
+                <p className="tabular font-mono text-sm text-muted">
+                  Saved <span className="font-semibold text-accent">{formatBytes(o.inBytes - o.outBytes)}</span> (
+                  {formatSaved(o.inBytes, o.outBytes)}) · {formatBytes(o.inBytes)} → {formatBytes(o.outBytes)}
+                </p>
+              )}
+              <p className="text-sm text-muted">
+                {[
+                  `${o.done} compressed`,
+                  o.restored ? `${o.restored} restored` : "",
+                  `${o.kept} kept as ${o.kept === 1 ? "it was" : "they were"}`,
+                  o.failed ? `${o.failed} failed` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
-              {stats.pending > 0 && (
-                <button
-                  type="button"
-                  onClick={stop}
-                  className="min-h-11 cursor-pointer rounded-md border border-border-strong bg-surface px-4 text-sm font-medium hover:bg-surface-2"
-                >
-                  Stop queued
+              {o.running > 0 && (
+                <button type="button" onClick={() => batch.stop()} className={button}>
+                  Stop
                 </button>
               )}
-              {stats.pending === 0 && (
-                <button
-                  type="button"
-                  onClick={clear}
-                  className="min-h-11 cursor-pointer rounded-md border border-border-strong bg-surface px-4 text-sm font-medium hover:bg-surface-2"
-                >
+              {o.running === 0 && (
+                <button type="button" onClick={clear} className={button}>
                   Clear list
                 </button>
               )}
-              <button
-                type="button"
-                onClick={downloadAll}
-                disabled={stats.done === 0 || zipping}
-                className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-accent-fg hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {zipping ? <Spinner /> : <DownloadIcon className="size-4" />}
-                Download all{stats.done > 0 ? ` (${stats.done})` : ""} as .zip
-              </button>
+              {deviceDone > 0 && (
+                <button type="button" onClick={zipDevice} disabled={zipping} className={serverDone ? button : primary}>
+                  {zipping ? <Spinner /> : <DownloadIcon className="size-4" />}
+                  {serverDone ? `Photos made here (${deviceDone})` : `Download all (${deviceDone})`} .zip
+                </button>
+              )}
+              {serverDone > 0 && (
+                <button type="button" onClick={() => batch.zipServer()} className={primary}>
+                  <DownloadIcon className="size-4" />
+                  {deviceDone ? `Server results (${serverDone})` : `Download all (${serverDone})`} .zip
+                </button>
+              )}
             </div>
           </div>
-          <ResultList items={items} onDownload={(it) => it.output && it.outName && save(it.output, it.outName)} />
-          {finished && stats.done > 0 && (
+          {o.running > 0 && (
+            <div
+              role="progressbar"
+              aria-label="Batch progress"
+              aria-valuemin={0}
+              aria-valuemax={o.started}
+              aria-valuenow={o.started - o.running}
+              className="h-2 overflow-hidden rounded-full bg-bar-in"
+            >
+              <div
+                className="h-full rounded-full bg-accent transition-[width]"
+                style={{ width: `${((o.started - o.running) / o.started) * 100}%` }}
+              />
+            </div>
+          )}
+          {notice && (
+            <p role="alert" className="text-sm text-danger">
+              {notice}
+            </p>
+          )}
+          {usesServer && (
             <p className="text-sm text-muted">
-              JPEG XL opens in Safari, Photoshop, GIMP, Affinity and most photo tools. Keep exact-mode files and you
-              can always get the original JPEG back by dropping them here.
+              Files sent to the server are deleted from it {hours ? `after ${hours} hours` : "after a while"}, 15 minutes
+              after you download them, or when you clear this list.
             </p>
           )}
         </section>
       )}
 
+      {items.length > 0 && <FileList items={items} onDownload={onDownload} onCompare={onCompare} />}
+
+      {finished && deviceDone > 0 && (
+        <p className="text-sm text-muted">
+          JPEG XL opens in Safari, Photoshop, GIMP, Affinity and most photo tools. Keep exact-mode files and you can always
+          get the original JPEG back on the Restore page.
+        </p>
+      )}
+
       <p aria-live="polite" className="sr-only">
         {live}
       </p>
+      <Compare source={compare} onClose={() => setCompare(null)} />
     </div>
   );
 }

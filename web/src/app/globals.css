@@ -7,7 +7,7 @@
   --surface: #ffffff;
   --surface-2: #eeeeea;
   --border: #d6d7d1;
-  --border-strong: #b9bbb3;
+  --border-strong: #878a83; /* 3:1 on every surface: control outlines (WCAG 1.4.11) */
   --text: #1a1c1e;
   --muted: #565b60;
   --accent: #0d6e66;
@@ -29,7 +29,7 @@
     --surface: #15191b;
     --surface-2: #1d2225;
     --border: #2a3135;
-    --border-strong: #3c454a;
+    --border-strong: #646d72;
     --text: #e7e9ea;
     --muted: #9ba4a9;
     --accent: #3fd0bc;
@@ -102,4 +102,9 @@ body {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* No scrolling the page behind an open dialog. */
+html:has(dialog[open]) {
+  overflow: hidden;
 }

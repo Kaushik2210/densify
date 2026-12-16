@@ -180,6 +180,136 @@ pub fn pair_live_photos(names: Vec<String>, videos: Vec<u8>, ids: Vec<String>) -
         .collect()
 }
 
+/// The analyze step's estimate for one file.
+#[wasm_bindgen]
+pub struct Estimate {
+    category: &'static str,
+    low: f64,
+    high: f64,
+    basis: &'static str,
+    note: String,
+}
+
+#[wasm_bindgen]
+impl Estimate {
+    /// As [`classify`] names it.
+    #[wasm_bindgen(getter)]
+    pub fn category(&self) -> String {
+        self.category.into()
+    }
+
+    /// Expected output size, lowest.
+    #[wasm_bindgen(getter)]
+    pub fn low(&self) -> f64 {
+        self.low
+    }
+
+    /// Expected output size, highest (equal to `low` unless it's a typical range).
+    #[wasm_bindgen(getter)]
+    pub fn high(&self) -> f64 {
+        self.high
+    }
+
+    /// `"measured"`, `"sampled"`, `"typical"` or `"kept"`.
+    #[wasm_bindgen(getter)]
+    pub fn basis(&self) -> String {
+        self.basis.into()
+    }
+
+    /// What the estimate rests on, or why the file would be kept.
+    #[wasm_bindgen(getter)]
+    pub fn note(&self) -> String {
+        self.note.clone()
+    }
+}
+
+fn estimate_settings(
+    exact: bool,
+    distance: f32,
+    effort: u8,
+    motion_split: bool,
+    dolby_vision_base_layer: bool,
+) -> densify_phone::estimate::Settings {
+    use densify_core::{DolbyVisionPolicy, MotionPhotoPolicy};
+    densify_phone::estimate::Settings {
+        image: Options {
+            mode: if exact { Mode::Exact } else { Mode::Visual },
+            distance: distance.clamp(0.5, 3.0),
+            effort: effort.clamp(1, 9),
+            strip_gps: false,
+        },
+        motion_photo: if motion_split {
+            MotionPhotoPolicy::Split
+        } else {
+            MotionPhotoPolicy::Rebuild
+        },
+        dolby_vision: if dolby_vision_base_layer {
+            DolbyVisionPolicy::BaseLayer
+        } else {
+            DolbyVisionPolicy::Skip
+        },
+    }
+}
+
+fn to_js(e: densify_phone::estimate::FileEstimate) -> Estimate {
+    Estimate {
+        category: category_name(e.category),
+        low: e.output.low as f64,
+        high: e.output.high as f64,
+        basis: e.basis.as_str(),
+        note: e.note,
+    }
+}
+
+/// Estimate a whole file (photos, HEIC, Motion Photos, short videos) before
+/// processing it: photos are measured on samples, the rest gets typical ranges.
+#[wasm_bindgen]
+pub fn estimate(
+    data: &[u8],
+    exact: bool,
+    distance: f32,
+    effort: u8,
+    motion_split: bool,
+    dolby_vision_base_layer: bool,
+) -> Estimate {
+    let s = estimate_settings(
+        exact,
+        distance,
+        effort,
+        motion_split,
+        dolby_vision_base_layer,
+    );
+    to_js(densify_phone::estimate::estimate(data, &s))
+}
+
+/// Estimate a video from its `moov` box (empty when it has none, as with
+/// Matroska), its first bytes and its size: large videos are never read whole.
+#[wasm_bindgen(js_name = estimateVideo)]
+pub fn estimate_video(
+    moov: &[u8],
+    head: &[u8],
+    size: f64,
+    exact: bool,
+    dolby_vision_base_layer: bool,
+) -> Estimate {
+    let s = estimate_settings(exact, 1.0, 1, false, dolby_vision_base_layer);
+    let kind = MediaKind::detect(head);
+    let moov = (!moov.is_empty()).then_some(moov);
+    to_js(densify_phone::estimate::video(moov, kind, size as u64, &s))
+}
+
+/// A video's length in seconds from its `moov` box, if it says.
+#[wasm_bindgen(js_name = videoDuration)]
+pub fn video_duration(moov: &[u8]) -> Option<f64> {
+    densify_phone::estimate::duration(moov)
+}
+
+/// The Live Photo identifier in a MOV's `moov` box, if it has one.
+#[wasm_bindgen(js_name = movIdentifier)]
+pub fn mov_identifier(moov: &[u8]) -> Option<String> {
+    densify_phone::live::video_identifier(moov)
+}
+
 /// A JPEG rebuilt from an exact-mode `.jxl`.
 #[wasm_bindgen]
 pub struct Restored {
@@ -237,11 +367,12 @@ impl Preview {
     }
 }
 
-/// Decode a `.jxl` to RGBA for previews (browsers can't display JXL natively).
+/// Decode a `.jxl` to sRGB RGBA for previews (browsers can't display JXL
+/// natively), matching how a canvas shows the original next to it.
 #[wasm_bindgen(js_name = decodePreview)]
 pub fn decode_preview(jxl: &[u8]) -> Result<Preview, JsError> {
     let (width, height, rgba) =
-        densify_image::decode_jxl_rgba8(jxl).map_err(|e| JsError::new(&e.to_string()))?;
+        densify_image::preview::jxl_srgb_rgba8(jxl).map_err(|e| JsError::new(&e.to_string()))?;
     Ok(Preview {
         width,
         height,

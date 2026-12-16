@@ -3,11 +3,10 @@
 Shrink images and videos — including multi-hour videos and phone camera media — to the
 smallest size that keeps their content. Rust core, web app + CLI. **Work in progress.**
 
-Status: milestone 6 of 8. Images work in the CLI and in the browser (`web/`). Video and
-phone media (HEIC, Live Photos, Motion Photos, Dolby Vision) work in the CLI and through the
-HTTP server (`densify-server`), whose upload and progress screens in the web app arrive in
-milestone 7. Until then the browser recognises phone media and leaves it whole rather than
-compress half of it.
+Status: milestone 7 of 8. Images work in the CLI and in the browser (`web/`). Video and
+phone media (HEIC, Live Photos, Motion Photos, Dolby Vision) work in the CLI, and in the web
+app through the HTTP server (`densify-server`). Still to come: Docker, CI, end-to-end tests
+and benchmarks.
 
 ## Guarantees (enforced in `densify-core`)
 
@@ -156,6 +155,8 @@ them in the browser, and the server refuses them.
 | `GET /api/jobs/{id}` | status, stage, progress, `kind`, result and its `outputs` |
 | `GET /api/jobs/{id}/events` | the same as `status` events, until the job finishes |
 | `GET /api/jobs/{id}/download`, `.../download/{n}` | the result; `n` ≥ 1 for a Live Photo's video or a split Motion Photo's video |
+| `GET /api/jobs/{id}/frames/{n}/before\|after` | PNG frames for the comparison slider, listed in the job's `frames` once it is done |
+| `POST /api/zip` (form: `jobs=id,id,…`) | every result of up to 2000 finished jobs as one streamed ZIP |
 | `DELETE /api/jobs/{id}` | cancel and delete |
 
 The kind of job follows from what was uploaded: a video, a HEIC photo, a Motion Photo, or a
@@ -163,6 +164,11 @@ Live Photo, which is two uploads in one job (`"video_upload_id"` for the `.MOV`;
 identifiers must match). Optional fields: `"distance"` (0.5–3.0) for photos, `"strip_gps"`,
 `"live_photo": "compress" | "still-only"`, `"motion_photo": "rebuild" | "split"` and
 `"dolby_vision": "skip" | "base-layer"`, as in the CLI.
+
+When a job finishes the server also renders before/after frames for the results page: at a
+quarter, half and three quarters of a video, or a HEIC photo and its JPEG XL, as PNG scaled to
+fit 1920×1080, since browsers can't show HEIC or always decode AV1. None for HDR video, which
+an 8-bit PNG would show washed out.
 
 A job that was running when the server stopped (shutdown or crash) is queued again on the
 next start and carries on from its finished chunks; its status then reports `resumed`.
@@ -172,7 +178,7 @@ Privacy and safety:
 - Uploads, inputs and results are stored under random UUIDv4 names, which are also the only
   way to reach a job. The original file name is kept only to name the download.
 - The input is deleted when its job finishes, the result 15 minutes after it has been
-  downloaded in full, and everything 24 hours after the job finished at the latest. A sweeper
+  downloaded in full (on its own or in a ZIP), and everything 24 hours after the job finished at the latest. A sweeper
   runs every minute and also deletes any file the database doesn't know.
 - Logs name routes (`/api/jobs/{id}`), never URLs, and identify jobs by an 8-character prefix
   of their ID; no file names or metadata are logged.
@@ -214,14 +220,28 @@ SELF_HOSTED=true cargo run --release -p densify-server
 
 ## Web app
 
-`web/` is a Next.js app that runs the same Rust code, compiled to wasm, in Web Workers:
-files never leave the device, and in production the Content-Security-Policy only allows
-requests to the page's own origin. It handles images; video and phone media need the CLI or
-the server (whose screens in the web app arrive in milestone 7). Dropped folders are
-classified with the same Rust code as the CLI: Motion Photos are recognised by their contents
-rather than compressed as plain JPEGs, and Live Photo stills and videos are paired (by
-identifier, then name) so that neither half is compressed without the other. Needs the `wasm32-unknown-unknown`
-target and `wasm-bindgen-cli` at the version in `Cargo.lock`.
+`web/` is a Next.js app with three pages:
+
+- **Compress** (`/`): drop files or whole folders. Each file is identified by its contents
+  (photo, HEIC, Live Photo pair, Motion Photo, video, Dolby Vision) and a *Before you start*
+  table estimates the saving per kind of file before anything is changed or uploaded: photos
+  by compressing samples of them in the browser, video and HEIC from typical ranges, the same
+  estimator as `densify analyze`. Then **Start**: photos are compressed in this tab by the Rust
+  code compiled to wasm in Web Workers and never leave the device; everything else is uploaded
+  (tus, resumable) to a densify server and followed live over server-sent events. Results show
+  each file's size before and after, its quality check (bit-exact, pixel-exact, SSIMULACRA2 or
+  VMAF), a before/after comparison slider (frames for video), and downloads one by one or as
+  a ZIP: built in the browser with fflate for photos, streamed by the server for the rest.
+- **Restore** (`/restore`): exact-mode JPEG XL back to the original JPEG, byte for byte.
+- **About** (`/about`): what exact and visual mean, why HEIC gains are small, the Live Photo,
+  Motion Photo and Dolby Vision caveats, the privacy model, and benchmarks.
+
+In production the Content-Security-Policy only allows requests to the page's own origin and,
+when it lives elsewhere, the densify server named by `NEXT_PUBLIC_DENSIFY_SERVER` (in
+development the app looks for one at `http://localhost:8080`). The server's `ALLOWED_ORIGIN`
+must name the web app. Without a server, photos still work and the page says how to start one.
+Needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` at the version in
+`Cargo.lock`.
 
 ```sh
 rustup target add wasm32-unknown-unknown

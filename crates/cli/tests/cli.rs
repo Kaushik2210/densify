@@ -336,3 +336,66 @@ fn live_photos_can_be_kept_and_motion_photos_split() {
     );
     assert!(out.join(still).exists() && out.join(extra).exists());
 }
+
+#[test]
+fn analyze_estimates_per_category_without_touching_anything() {
+    let Some(tools) = encoder() else {
+        eprintln!("skipping: no ffmpeg with SVT-AV1 and VMAF");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dcim = camera_roll(&tools, dir.path());
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../image/tests/fixtures/ffmpeg-420-comment.jpg"
+        ),
+        dcim.join("plain.jpg"),
+    )
+    .unwrap();
+    let before = hashes(&dcim);
+
+    let out = densify(&["analyze", "--json", s(&dcim)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cats = &doc["categories"];
+    assert_eq!(cats["live photos"]["files"], 2, "{doc:#}");
+    assert_eq!(cats["motion photos"]["files"], 1, "{doc:#}");
+    assert_eq!(cats["photos"]["files"], 1, "{doc:#}");
+    let file = |name: &str| {
+        doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"].as_str().unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("no {name} in {doc:#}"))
+            .clone()
+    };
+    let plain = file("plain.jpg");
+    assert!(
+        matches!(plain["basis"].as_str(), Some("sampled" | "measured")),
+        "{plain}"
+    );
+    assert!(plain["estimate_low"].as_u64() < plain["size"].as_u64());
+    let mov = file("IMG_0001.MOV");
+    assert_eq!(mov["basis"], "typical", "{mov}");
+
+    // Keeping Live Photos shows them as kept.
+    let out = densify(&["analyze", "--json", "--live-photo", "keep", s(&dcim)]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let live = &doc["categories"]["live photos"];
+    assert_eq!(live["estimate_low"], live["bytes"], "{doc:#}");
+
+    // The table says what the numbers rest on.
+    let out = densify(&["analyze", s(&dcim)]);
+    let table = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        table.contains("estimated after") && table.contains("typical"),
+        "{table}"
+    );
+    assert_eq!(hashes(&dcim), before, "analyze changed an input");
+}

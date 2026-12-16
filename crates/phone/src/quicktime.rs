@@ -246,6 +246,55 @@ pub fn tracks(data: &[u8]) -> Result<Vec<Track>> {
         .collect()
 }
 
+/// What the analyze step needs to know about a video, from its `moov` box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoSummary {
+    /// The video track's sample entry, e.g. `avc1`, `hvc1`, `av01`.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    /// Milliseconds.
+    pub duration_ms: u64,
+}
+
+/// A summary of the first video track. `data` is the file, or just its
+/// `moov` box.
+pub fn video_summary(data: &[u8]) -> Result<Option<VideoSummary>> {
+    let m = moov(data)?;
+    let (timescale, mvhd) = timescale(data, m)?;
+    let b = &data[mvhd.body_range()];
+    let duration = if b.first() == Some(&1) {
+        b.get(24..32)
+            .and_then(|d| d.try_into().ok())
+            .map(u64::from_be_bytes)
+    } else {
+        b.get(16..20)
+            .and_then(|d| d.try_into().ok())
+            .map(|d| u64::from(u32::from_be_bytes(d)))
+    }
+    .unwrap_or(0);
+    let Some(video) = tracks(data)?.into_iter().find(|t| &t.handler == b"vide") else {
+        return Ok(None);
+    };
+    // Visual sample entry: 8 bytes of header fields, 16 of pre-defined and
+    // reserved, then width and height.
+    let s = stsd(data, video.trak)?;
+    let entry = children(data, s.body + 8..s.end)?
+        .first()
+        .copied()
+        .ok_or_else(|| malformed("empty stsd"))?;
+    let dim = |at: usize| {
+        data.get(entry.body + at..entry.body + at + 2)
+            .map_or(0, |d| u32::from(u16::from_be_bytes([d[0], d[1]])))
+    };
+    Ok(Some(VideoSummary {
+        codec: String::from_utf8_lossy(&video.sample_entry).into_owned(),
+        width: dim(24),
+        height: dim(26),
+        duration_ms: rescale(duration, timescale, 1000),
+    }))
+}
+
 /// Where each chunk of a track's samples is in the file.
 pub fn chunks(data: &[u8], trak: BoxRef) -> Result<Vec<Range<usize>>> {
     let kids = children(data, stbl(data, trak)?.body_range())?;

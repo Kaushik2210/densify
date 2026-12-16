@@ -3,7 +3,29 @@ import { useRef, useState } from "react";
 import { fromDataTransfer, fromFiles, type Picked } from "@/lib/collect";
 import { UploadIcon } from "./Icons";
 
-export function DropZone({ onFiles, compact }: { onFiles: (f: Picked[]) => void; compact: boolean }) {
+const MEDIA =
+  "image/*,video/*,.jxl,.heic,.heif,.mov,.mp4,.m4v,.mkv,.webm";
+
+export function DropZone({
+  onFiles,
+  compact,
+  title = "Drop photos, videos or whole folders here",
+  more = "Drop more files or folders here, or",
+  hint = (
+    <>
+      Photos (JPEG, PNG, TIFF, BMP, WebP) are compressed in this browser. Videos, HEIC, Live Photos and Motion Photos go
+      to your densify server once you press Start. Nothing happens until then. You can also paste images.
+    </>
+  ),
+  accept = MEDIA,
+}: {
+  onFiles: (f: Picked[]) => void;
+  compact: boolean;
+  title?: string;
+  more?: string;
+  hint?: React.ReactNode;
+  accept?: string;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const folder = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
@@ -29,12 +51,13 @@ export function DropZone({ onFiles, compact }: { onFiles: (f: Picked[]) => void;
     >
       {!compact && <UploadIcon className="size-8 text-muted" />}
       <p className={compact ? "text-sm text-muted" : "text-base"}>
-        {compact ? "Drop more photos or folders here, or" : "Drop photos or folders here"}
+        {compact ? more : title}
       </p>
       <div className="flex flex-wrap justify-center gap-2">
         <button
           type="button"
           onClick={() => input.current?.click()}
+          data-drop-primary
           className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-accent-fg transition-colors hover:bg-accent-hover"
         >
           <UploadIcon className="size-4" />
@@ -48,18 +71,13 @@ export function DropZone({ onFiles, compact }: { onFiles: (f: Picked[]) => void;
           Choose a folder
         </button>
       </div>
-      {!compact && (
-        <p className="text-sm text-muted">
-          JPEG, PNG, TIFF, BMP, WebP. Drop a <span className="font-mono">.jxl</span> made in exact mode to get the
-          original JPEG back. Live Photos and Motion Photos are recognised and never split. You can also paste images.
-        </p>
-      )}
+      {!compact && <p className="max-w-prose text-sm text-muted">{hint}</p>}
       <input
         ref={input}
         type="file"
         multiple
         hidden
-        accept="image/jpeg,image/png,image/tiff,image/bmp,image/webp,image/jxl,.jxl,image/heic,image/heif,.heic,.heif,video/quicktime,.mov"
+        accept={accept}
         onChange={(e) => {
           if (e.target.files) onFiles(fromFiles(e.target.files));
           e.target.value = "";

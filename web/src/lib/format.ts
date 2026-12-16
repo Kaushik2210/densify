@@ -37,3 +37,31 @@ export function outputName(input: string, ext: string, taken: Set<string> = new 
   for (let n = 1; taken.has(name); n++) name = `${dir}${stem}-${n}.${ext}`;
   return name;
 }
+
+/** A size range, e.g. "1.2 – 1.6 MB"; a single size when the ends meet. */
+export function formatRange(low: number, high: number): string {
+  if (Math.round(low) === Math.round(high)) return formatBytes(Math.round(low));
+  const [a, b] = [formatBytes(Math.round(low)), formatBytes(Math.round(high))];
+  const unit = (s: string) => s.split(" ")[1];
+  return unit(a) === unit(b) ? `${a.split(" ")[0]} – ${b}` : `${a} – ${b}`;
+}
+
+/** The saving a range of output sizes means, e.g. "20–45%". */
+export function formatSavedRange(input: number, low: number, high: number): string {
+  const most = formatSaved(input, low);
+  const least = formatSaved(input, high);
+  return most === least ? most : `${least.replace("%", "")}–${most}`;
+}
+
+/** Seconds as m:ss or h:mm:ss, e.g. 75 → "1:15". */
+export function formatClock(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const [h, m, r] = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60];
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+}
+
+/** The last part of a path. */
+export function baseName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}

@@ -28,3 +28,15 @@ test("output names swap the extension, keep folders and dedupe", () => {
   assert.equal(outputName(".hidden", "jxl"), ".hidden.jxl");
   assert.equal(outputName("a.jpg", "jxl", new Set(["a.jxl", "a-1.jxl"])), "a-2.jxl");
 });
+
+test("ranges, clocks and names read naturally", async () => {
+  const { formatRange, formatSavedRange, formatClock, baseName } = await import("../src/lib/format.ts");
+  assert.equal(formatRange(1_200_000, 1_600_000), "1.2 – 1.6 MB");
+  assert.equal(formatRange(800_000, 1_600_000), "800 kB – 1.6 MB");
+  assert.equal(formatRange(5000, 5000), "5.0 kB");
+  assert.equal(formatSavedRange(1000, 550, 800), "20–45%");
+  assert.equal(formatSavedRange(1000, 1000, 1000), "0%");
+  assert.equal(formatClock(75), "1:15");
+  assert.equal(formatClock(3725), "1:02:05");
+  assert.equal(baseName("DCIM/100APPLE/IMG_0001.HEIC"), "IMG_0001.HEIC");
+});

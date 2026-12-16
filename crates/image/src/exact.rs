@@ -69,7 +69,7 @@ fn jpeg_recompress(input: &[u8]) -> Result<Compressed> {
     })
 }
 
-fn jpeg_orientation(input: &[u8]) -> Option<u16> {
+pub(crate) fn jpeg_orientation(input: &[u8]) -> Option<u16> {
     use image::ImageDecoder;
     let mut dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(input)).ok()?;
     let exif = dec.exif_metadata().ok().flatten()?;

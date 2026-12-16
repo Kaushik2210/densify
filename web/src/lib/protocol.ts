@@ -1,6 +1,9 @@
 // Messages between the page and the compression workers.
 
 export type Mode = "visual" | "exact";
+export type LivePhotoPolicy = "compress" | "still-only" | "keep";
+export type MotionPhotoPolicy = "rebuild" | "split" | "keep";
+export type DolbyVisionPolicy = "skip" | "base-layer";
 
 export interface Settings {
   mode: Mode;
@@ -12,15 +15,56 @@ export interface Settings {
   minGain: number;
   /** Remove GPS locations from outputs. */
   stripGps: boolean;
+  /** VMAF target for video in visual mode, 90–98 (server). */
+  vmaf: number;
+  livePhoto: LivePhotoPolicy;
+  motionPhoto: MotionPhotoPolicy;
+  dolbyVision: DolbyVisionPolicy;
 }
 
-export interface Job {
-  id: number;
-  bytes: ArrayBuffer;
-  settings: Settings;
-}
+export const DEFAULT_SETTINGS: Settings = {
+  mode: "visual",
+  distance: 1.0,
+  effort: 5,
+  minGain: 0,
+  stripGps: false,
+  vmaf: 95,
+  livePhoto: "compress",
+  motionPhoto: "rebuild",
+  dolbyVision: "skip",
+};
+
+/** What a worker is asked to do with a file's bytes. */
+export type Task =
+  | { task: "compress"; id: number; bytes: ArrayBuffer; settings: Settings }
+  | { task: "estimate"; id: number; gen: number; bytes: ArrayBuffer; settings: Settings }
+  | { task: "preview"; id: number; bytes: ArrayBuffer };
 
 export type Verification = "bit-exact" | "pixel-exact" | "ssimulacra2" | "restored" | "other";
+
+export type Basis = "measured" | "sampled" | "typical" | "kept";
+
+export interface EstimateResult {
+  id: number;
+  status: "estimate";
+  /** Echoed from the task, so answers for old settings can be ignored. */
+  gen: number;
+  category: string;
+  low: number;
+  high: number;
+  basis: Basis;
+  note: string;
+  ms: number;
+}
+
+export interface PreviewResult {
+  id: number;
+  status: "preview";
+  width: number;
+  height: number;
+  rgba: ArrayBuffer;
+  ms: number;
+}
 
 export type JobResult =
   | {
@@ -36,6 +80,16 @@ export type JobResult =
       ms: number;
     }
   | { id: number; status: "nogain"; outputSize: number; ms: number }
-  | { id: number; status: "skipped" | "failed"; reason: string; ms: number; crashed?: boolean };
+  | {
+      id: number;
+      status: "skipped" | "failed";
+      reason: string;
+      ms: number;
+      crashed?: boolean;
+      /** What the file turned out to be, when that's why it was skipped. */
+      category?: string;
+    }
+  | EstimateResult
+  | PreviewResult;
 
 export type WorkerMessage = { type: "ready" } | { type: "init-failed"; reason: string } | { type: "result"; result: JobResult };

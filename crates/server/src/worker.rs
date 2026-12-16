@@ -10,6 +10,7 @@ use densify_core::{
     DolbyVisionPolicy, LivePhotoPolicy, MediaKind, Mode, MotionPhotoPolicy, Verification,
 };
 use densify_phone::live_job::{self, LiveOutcome, LivePolicy, LiveSettings, Part};
+use densify_phone::motion;
 use densify_phone::motion_job::{self, MotionOutcome};
 use densify_phone::video::VideoSettings;
 use densify_phone::{PhoneError, heic};
@@ -18,7 +19,8 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::hub::{ExtraOutput, JobOptions, JobView, Kind, Resumed, Status, mode_str};
+use crate::frames;
+use crate::hub::{ExtraOutput, Frame, JobOptions, JobView, Kind, Resumed, Status, mode_str};
 use crate::store::{Finish, JobRow};
 use crate::util::{now, short};
 use crate::{AppState, Dirs, lock};
@@ -62,6 +64,8 @@ enum Made {
         files: Vec<ExtraOutput>,
         verification: Verification,
         notes: Vec<String>,
+        /// Before/after images saved for the comparison.
+        frames: Vec<Frame>,
     },
     NoGain(String),
     Skipped(String),
@@ -170,6 +174,38 @@ fn kept_ext(data: &[u8]) -> &'static str {
     }
 }
 
+/// Frames of a Motion Photo's video and of its compressed video: inside
+/// the rebuilt photo (`inside`) or a file of its own (`file`).
+fn motion_frames(
+    tools: &Tools,
+    dirs: &Dirs,
+    id: Uuid,
+    original: &[u8],
+    inside: Option<&[u8]>,
+    file: Option<&std::path::Path>,
+) -> Vec<Frame> {
+    let work = dirs.work(id);
+    let Ok(mp) = motion::MotionPhoto::parse(original) else {
+        return Vec::new();
+    };
+    let before = work.join("frames-original.mp4");
+    let after = match (inside, file) {
+        (_, Some(f)) => f.to_path_buf(),
+        (Some(bytes), None) => {
+            let p = work.join("frames-compressed.mp4");
+            if std::fs::write(&p, bytes).is_err() {
+                return Vec::new();
+            }
+            p
+        }
+        (None, None) => return Vec::new(),
+    };
+    if std::fs::write(&before, mp.video_bytes()).is_err() {
+        return Vec::new();
+    }
+    frames::video(tools, &before, &after, &dirs.frames(id))
+}
+
 /// Compress the job's input into `output.<ext>` (and `output-1.<ext>`...)
 /// next to it.
 fn process(
@@ -210,6 +246,13 @@ fn process(
                             )?);
                             let size = std::fs::metadata(&tmp)?.len();
                             std::fs::rename(&tmp, dirs.output(id, ext))?;
+                            progress(Progress::Stage("saving frames to compare".into()));
+                            let frames = frames::video(
+                                tools,
+                                &input,
+                                &dirs.output(id, ext),
+                                &dirs.frames(id),
+                            );
                             Made::Done {
                                 files: vec![ExtraOutput {
                                     ext: ext.into(),
@@ -218,6 +261,7 @@ fn process(
                                 }],
                                 verification,
                                 notes,
+                                frames,
                             }
                         }
                         Outcome::NoGain { reason } => Made::NoGain(reason),
@@ -248,10 +292,16 @@ fn process(
             {
                 return Ok(Made::NoGain(format!("already efficient: {why}")));
             }
+            let files = place(dirs, id, &[("jxl".into(), &c.data, false)])?;
+            progress(Progress::Stage("saving a preview to compare".into()));
+            let frames = heic::decode(tools, &data)
+                .map(|px| frames::photo(&px, &c.data, &dirs.frames(id)))
+                .unwrap_or_default();
             Ok(Made::Done {
-                files: place(dirs, id, &[("jxl".into(), &c.data, false)])?,
+                files,
                 verification: c.verification,
                 notes: c.notes,
+                frames,
             })
         }
         Kind::MotionPhoto => {
@@ -277,11 +327,16 @@ fn process(
                     notes,
                 } => match gain(size, out.len() as u64, "the rebuilt Motion Photo") {
                     Some(no) => no,
-                    None => Made::Done {
-                        files: place(dirs, id, &[("jpg".into(), &out, false)])?,
-                        verification,
-                        notes,
-                    },
+                    None => {
+                        let files = place(dirs, id, &[("jpg".into(), &out, false)])?;
+                        let after = motion::MotionPhoto::parse(&out).map(|m| m.video_bytes());
+                        Made::Done {
+                            files,
+                            verification,
+                            notes,
+                            frames: motion_frames(tools, dirs, id, &data, after.ok(), None),
+                        }
+                    }
                 },
                 MotionOutcome::Split {
                     still,
@@ -296,18 +351,23 @@ fn process(
                     "the photo and video together",
                 ) {
                     Some(no) => no,
-                    None => Made::Done {
-                        files: place(
+                    None => {
+                        let files = place(
                             dirs,
                             id,
                             &[
                                 (still_ext.into(), &still, false),
-                                (video_ext, &video, false),
+                                (video_ext.clone(), &video, false),
                             ],
-                        )?,
-                        verification,
-                        notes,
-                    },
+                        )?;
+                        let after = dirs.extra_output(id, 1, &video_ext);
+                        Made::Done {
+                            files,
+                            verification,
+                            notes,
+                            frames: motion_frames(tools, dirs, id, &data, None, Some(&after)),
+                        }
+                    }
                 },
                 MotionOutcome::NoGain(why) => Made::NoGain(why),
                 MotionOutcome::Skipped(why) => Made::Skipped(why),
@@ -345,10 +405,24 @@ fn process(
                     if let Some(v) = &v {
                         files.push((ext(v), v.data.as_slice(), true));
                     }
+                    let files = place(dirs, id, &files)?;
+                    let frames = match v.as_ref() {
+                        Some(v) => {
+                            progress(Progress::Stage("saving frames to compare".into()));
+                            frames::video(
+                                tools,
+                                &dirs.pair_input(id),
+                                &dirs.extra_output(id, 1, &ext(v)),
+                                &dirs.frames(id),
+                            )
+                        }
+                        None => Vec::new(),
+                    };
                     Made::Done {
-                        files: place(dirs, id, &files)?,
+                        files,
                         verification,
                         notes,
+                        frames,
                     }
                 }
                 LiveOutcome::NoGain(why) => Made::NoGain(why),
@@ -443,6 +517,7 @@ async fn run(s: &AppState, row: JobRow) {
         finished_at: now(),
         expires_at: now() + s.cfg.retention.as_secs() as i64,
         extra_outputs: "[]".into(),
+        frames: "[]".into(),
     };
     let first_ext;
     match result {
@@ -450,6 +525,7 @@ async fn run(s: &AppState, row: JobRow) {
             files,
             verification,
             mut notes,
+            frames,
         })) => {
             if let Some(r) = s.hub.get(id).and_then(|v| v.resumed) {
                 notes.push(format!(
@@ -465,6 +541,7 @@ async fn run(s: &AppState, row: JobRow) {
                 serde_json::to_string(&files[1.min(files.len())..]).unwrap_or_else(|_| "[]".into());
             fin.verification = serde_json::to_string(&verification).ok();
             fin.notes = serde_json::to_string(&notes).unwrap_or_else(|_| "[]".into());
+            fin.frames = serde_json::to_string(&frames).unwrap_or_else(|_| "[]".into());
         }
         Ok(Ok(Made::NoGain(reason))) => {
             fin.status = Status::NoGain.as_str();

@@ -170,9 +170,13 @@ pub struct AnalyzeArgs {
     #[arg(required = true)]
     pub inputs: Vec<PathBuf>,
 
-    /// Print machine-readable JSON instead of a table.
+    /// Print machine-readable JSON (per category and per file) instead of a table.
     #[arg(long)]
     pub json: bool,
+
+    /// The settings `compress` would run with; estimates follow them.
+    #[command(flatten)]
+    pub settings: SettingsArgs,
 }
 
 #[derive(Debug, Args)]

@@ -4,13 +4,13 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::{Form, Json};
 use densify_core::kind::SNIFF_LEN;
 use densify_core::{
     Category, DolbyVisionPolicy, LivePhotoPolicy, MediaKind, Mode, MotionPhotoPolicy,
@@ -24,12 +24,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::hub::{ExtraOutput, JobOptions, JobView, Kind, Status, download_name, mode_str};
+use crate::hub::{ExtraOutput, Frame, JobOptions, JobView, Kind, Status, download_name, mode_str};
 use crate::store::{JobRow, Upload};
 use crate::tus::parse_id;
 use crate::util::{content_disposition, now, short};
+use crate::{AppState, frames, zip};
 
 /// A downloaded result is kept this much longer, in case saving it failed.
 const AFTER_DOWNLOAD: i64 = 15 * 60;
@@ -344,6 +344,7 @@ pub async fn create(
         options: serde_json::to_string(&options).map_err(ApiError::internal)?,
         pair_name: video_upload.as_ref().and_then(|u| u.name.clone()),
         extra_outputs: "[]".into(),
+        frames: "[]".into(),
     };
     if let Err(e) = s.store.insert_job(&row).await {
         let _ = tokio::fs::rename(s.dirs.input(id), &path).await;
@@ -536,6 +537,145 @@ async fn serve(s: AppState, id: &str, n: usize) -> ApiResult<Response> {
             (header::CONTENT_TYPE, mime(ext).to_owned()),
             (header::CONTENT_LENGTH, size.to_string()),
             (header::CONTENT_DISPOSITION, content_disposition(&name)),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response())
+}
+
+/// `GET /api/jobs/{id}/frames/{n}/{before|after}`: one side of a finished
+/// job's before/after comparison, as PNG.
+pub async fn frame(
+    State(s): State<AppState>,
+    Path((id, n, side)): Path<(String, usize, String)>,
+) -> ApiResult<Response> {
+    let id = parse_id(&id, "job")?;
+    let row = s
+        .store
+        .job(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("job"))?;
+    let frames: Vec<Frame> = serde_json::from_str(&row.frames).map_err(ApiError::internal)?;
+    if row.status != Status::Done.as_str() || n >= frames.len() {
+        return Err(ApiError::not_found("frame"));
+    }
+    let dir = s.dirs.frames(id);
+    let path = match side.as_str() {
+        "before" => frames::before(&dir, n),
+        "after" => frames::after(&dir, n),
+        _ => return Err(ApiError::not_found("frame")),
+    };
+    let png = match tokio::fs::read(path).await {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::not_found("frame"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        png,
+    )
+        .into_response())
+}
+
+/// The most jobs one ZIP may hold.
+const ZIP_MAX_JOBS: usize = 2000;
+
+#[derive(Deserialize)]
+pub struct ZipForm {
+    /// Job IDs, separated by commas.
+    jobs: String,
+}
+
+/// `POST /api/zip`, a form with `jobs` (IDs separated by commas): every
+/// result of those finished jobs as one ZIP, streamed. A form rather than
+/// JSON so a page can submit it and let the browser save the download.
+pub async fn zip(State(s): State<AppState>, Form(form): Form<ZipForm>) -> ApiResult<Response> {
+    let ids = form
+        .jobs
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| parse_id(id, "job"))
+        .collect::<ApiResult<Vec<Uuid>>>()?;
+    if ids.is_empty() || ids.len() > ZIP_MAX_JOBS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("a ZIP takes 1 to {ZIP_MAX_JOBS} jobs"),
+        ));
+    }
+    let mut entries = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    for &id in &ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let row = s
+            .store
+            .job(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("job"))?;
+        let view = JobView::from_row(&row).map_err(ApiError::internal)?;
+        let (Some(ext), Status::Done) = (row.output_ext.as_deref(), view.status) else {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "job {} has nothing to download: it is {}",
+                    short(&id),
+                    row.status
+                ),
+            ));
+        };
+        let extra: Vec<ExtraOutput> =
+            serde_json::from_str(&row.extra_outputs).map_err(ApiError::internal)?;
+        let paths = std::iter::once(s.dirs.output(id, ext)).chain(
+            extra
+                .iter()
+                .enumerate()
+                .map(|(n, e)| s.dirs.extra_output(id, n + 1, &e.ext)),
+        );
+        for (path, out) in paths.zip(&view.outputs) {
+            let size = match tokio::fs::metadata(&path).await {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ApiError::not_found("result"));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            entries.push(zip::Entry {
+                name: zip::unique(&out.file_name, &mut taken),
+                path,
+                size,
+                modified: row.finished_at.unwrap_or_else(now),
+            });
+        }
+    }
+    let plan = zip::Plan::new(entries);
+    let len = plan.len();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        if plan.send(&tx).await {
+            for id in seen {
+                let _ = s.store.expire_by(id, now() + AFTER_DOWNLOAD).await;
+            }
+            info!(jobs = ids.len(), bytes = len, "results downloaded as a ZIP");
+        }
+    });
+    let (year, month, day, ..) = crate::util::civil(now());
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_owned()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                content_disposition(&format!("densify-{year}-{month:02}-{day:02}.zip")),
+            ),
             (header::CACHE_CONTROL, "no-store".to_owned()),
         ],
         Body::from_stream(ReceiverStream::new(rx)),

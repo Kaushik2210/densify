@@ -634,17 +634,74 @@ async fn a_video_job_runs_reports_progress_and_downloads() {
     assert_eq!(r.body.len() as u64, last["output_size"].as_u64().unwrap());
     assert_eq!(&r.body[4..8], b"ftyp");
     assert!(r.body.len() < clip.len());
+    let result = r.body;
+
+    // Frames to compare, at a quarter, half and three quarters through.
+    let frames = last["frames"].as_array().expect("frames");
+    let at: Vec<f64> = frames.iter().map(|f| f["at"].as_f64().unwrap()).collect();
+    assert_eq!(at.len(), 3, "{last}");
+    assert!((at[1] - 1.0).abs() < 0.05, "{at:?}");
+    let mut sizes = Vec::new();
+    for side in ["before", "after"] {
+        let r = http(addr, "GET", frames[1][side].as_str().unwrap(), &[], b"").await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("image/png"));
+        assert_eq!(&r.body[..8], b"\x89PNG\r\n\x1a\n");
+        sizes.push(r.body[16..24].to_vec());
+    }
+    assert_eq!(sizes[0], sizes[1], "the two sides differ in size");
+    for bad in ["3/before", "0/sideways"] {
+        let r = http(
+            addr,
+            "GET",
+            &format!("/api/jobs/{id}/frames/{bad}"),
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(r.status, 404, "{bad}");
+    }
+
+    // Every result as one ZIP, its length known up front.
+    let form = [("Content-Type", "application/x-www-form-urlencoded")];
+    let r = http(
+        addr,
+        "POST",
+        "/api/zip",
+        &form,
+        format!("jobs={id}").as_bytes(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.header("content-type"), Some("application/zip"));
+    assert_eq!(
+        r.header("content-length"),
+        Some(r.body.len().to_string().as_str())
+    );
+    assert!(r.header("content-disposition").unwrap().contains(".zip"));
+    assert_eq!(&r.body[..4], b"PK\x03\x04");
+    let name_len = u16::from_le_bytes([r.body[26], r.body[27]]) as usize;
+    assert_eq!(&r.body[30..30 + name_len], b"Beach Day.mp4");
+    let at = 30 + name_len;
+    assert_eq!(&r.body[at..at + result.len()], result.as_slice());
+    assert_eq!(&r.body[r.body.len() - 22..][..4], b"PK\x05\x06");
+    for bad in ["jobs=", "jobs=not-a-job", "nothing=1"] {
+        let r = http(addr, "POST", "/api/zip", &form, bad.as_bytes()).await;
+        // Malformed IDs are unknown jobs (404), as everywhere else.
+        assert!(matches!(r.status, 400 | 404 | 422), "{bad}: {}", r.status);
+    }
 
     // Downloaded: kept 15 more minutes, in case saving it failed.
     let r = http(addr, "GET", &format!("/api/jobs/{id}"), &[], b"").await;
     let left = r.json()["expires_at"].as_i64().unwrap() - densify_now();
     assert!((800..=900).contains(&left), "{left}");
-    // Only the result is left on disk.
-    let files: Vec<_> = std::fs::read_dir(&job_dirs(&data)[0])
+    // Only the result and its frames are left on disk.
+    let mut files: Vec<_> = std::fs::read_dir(&job_dirs(&data)[0])
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(files, ["output.mp4"]);
+    files.sort();
+    assert_eq!(files, ["frames", "output.mp4"]);
 
     assert_eq!(
         http(addr, "DELETE", &format!("/api/jobs/{id}"), &[], b"")
@@ -901,6 +958,8 @@ async fn phone_media_jobs_keep_live_photos_whole_and_split_motion_photos() {
         (s.body.len() + v.body.len()) as u64,
         last["output_size"].as_u64().unwrap()
     );
+    assert_eq!(last["frames"].as_array().map(Vec::len), Some(3), "{last}");
+    let live_id = id.clone();
 
     // A Motion Photo, split in two.
     let clip = testkit::phone_clip(&tools, dir.path(), 2);
@@ -925,5 +984,31 @@ async fn phone_media_jobs_keep_live_photos_whole_and_split_motion_photos() {
     assert_eq!(names, ["PXL_20240601.MP.jxl", "PXL_20240601.MP.mp4"]);
     let r = http(addr, "GET", &format!("/api/jobs/{id}/download/2"), &[], b"").await;
     assert_eq!(r.status, 404);
+    assert_eq!(last["frames"].as_array().map(Vec::len), Some(3), "{last}");
+
+    // Both jobs in one ZIP: all four files.
+    let r = http(
+        addr,
+        "POST",
+        "/api/zip",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        format!("jobs={live_id}%2C{id}").as_bytes(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.header("content-length"),
+        Some(r.body.len().to_string().as_str())
+    );
+    let entries = r.body.windows(4).filter(|w| w == b"PK\x01\x02").count();
+    assert_eq!(entries, 4);
+    for name in [
+        "IMG_0001.jxl",
+        video_name,
+        "PXL_20240601.MP.jxl",
+        "PXL_20240601.MP.mp4",
+    ] {
+        assert!(find(&r.body, name.as_bytes()).is_some(), "{name} missing");
+    }
     srv.shutdown().await.unwrap();
 }

@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use densify_core::manifest::{EntryStatus, JobSettings, MANIFEST_FILE, Manifest, Mode, Summary};
+use densify_core::manifest::{
+    EntryStatus, JobSettings, LivePhotoPolicy, MANIFEST_FILE, Manifest, Mode, Summary,
+};
 use densify_core::verify::{Decision, decide, no_gain_reason};
 use densify_core::{Category, Entry, MediaKind, human_bytes, paths};
 
@@ -522,30 +524,164 @@ fn restore(args: RestoreArgs) -> Result<()> {
 struct CategoryStats {
     files: usize,
     bytes: u64,
+    /// Expected output, from `estimate_low` to `estimate_high`.
+    estimate_low: u64,
+    estimate_high: u64,
+}
+
+#[derive(serde::Serialize)]
+struct FileEstimateRow {
+    path: String,
+    category: &'static str,
+    size: u64,
+    estimate_low: u64,
+    estimate_high: u64,
+    /// `measured`, `sampled`, `typical` or `kept`.
+    basis: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    note: String,
 }
 
 fn analyze(args: AnalyzeArgs) -> Result<()> {
+    use densify_phone::estimate::{self, Basis, FileEstimate};
+    let settings = JobSettings::from(args.settings);
+    let est = phone::estimate_settings(&settings);
     let files = walk::collect(&args.inputs, None)?;
-    let mut by_cat: BTreeMap<String, CategoryStats> = BTreeMap::new();
-    for f in &files {
-        let kind = MediaKind::detect_file(&f.path)
-            .with_context(|| format!("cannot read {}", f.path.display()))?;
-        let size = std::fs::metadata(&f.path)?.len();
-        let stats = by_cat
-            .entry(category_label(kind.category()).to_string())
-            .or_default();
-        stats.files += 1;
-        stats.bytes += size;
+    // Category first (cheap), so Live Photos can be paired before estimating.
+    let kinds: Vec<(MediaKind, Category, u64)> = files
+        .par_iter()
+        .map(|f| {
+            let kind = MediaKind::detect_file(&f.path)
+                .with_context(|| format!("cannot read {}", f.path.display()))?;
+            let size = std::fs::metadata(&f.path)?.len();
+            let cat = densify_phone::classify::classify_file(&f.path, kind)
+                .unwrap_or_else(|_| kind.category());
+            Ok((kind, cat, size))
+        })
+        .collect::<Result<_>>()?;
+    let named: Vec<(String, MediaKind, Category, &Path)> = files
+        .iter()
+        .zip(&kinds)
+        .map(|(f, &(k, c, _))| {
+            (
+                f.layout.to_string_lossy().into_owned(),
+                k,
+                c,
+                f.path.as_path(),
+            )
+        })
+        .collect();
+    let mut partner = vec![None; files.len()];
+    for (s, v) in phone::live_pairs(&named) {
+        partner[s] = Some(false);
+        partner[v] = Some(true);
+    }
+    let rows: Vec<FileEstimateRow> = files
+        .par_iter()
+        .zip(&kinds)
+        .zip(&partner)
+        .map(|((f, &(kind, category, size)), &pair)| {
+            let kept = |note: &str| FileEstimate {
+                category,
+                output: densify_core::estimate::Range::exact(size),
+                basis: Basis::Kept,
+                note: note.into(),
+            };
+            let mut e = match (pair, settings.live_photo) {
+                (Some(_), LivePhotoPolicy::Keep) => kept("Live Photos are left as they are (keep)"),
+                (Some(true), LivePhotoPolicy::StillOnly) => {
+                    kept("left out of the output (--live-photo still-only)")
+                }
+                _ if category.is_video() => {
+                    let moov = densify_phone::quicktime::read_moov(&f.path).ok();
+                    estimate::video(moov.as_ref().map(|m| m.0.as_slice()), kind, size, &est)
+                }
+                _ => estimate::estimate(
+                    &std::fs::read(&f.path)
+                        .with_context(|| format!("cannot read {}", f.path.display()))?,
+                    &est,
+                ),
+            };
+            if pair.is_some() {
+                e.category = Category::LivePhoto;
+            }
+            Ok(FileEstimateRow {
+                path: f.layout.to_string_lossy().into_owned(),
+                category: category_label(e.category),
+                size,
+                estimate_low: e.output.low,
+                estimate_high: e.output.high,
+                basis: e.basis.as_str(),
+                note: e.note,
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    let mut by_cat: BTreeMap<&str, CategoryStats> = BTreeMap::new();
+    for r in &rows {
+        let s = by_cat.entry(r.category).or_default();
+        s.files += 1;
+        s.bytes += r.size;
+        s.estimate_low += r.estimate_low;
+        s.estimate_high += r.estimate_high;
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&by_cat)?);
+        let doc = serde_json::json!({ "categories": by_cat, "files": rows });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
-    println!("{:<14} {:>7} {:>11}", "category", "files", "size");
+    let range = |lo: u64, hi: u64| {
+        if lo == hi {
+            human_bytes(lo)
+        } else {
+            format!("{} – {}", human_bytes(lo), human_bytes(hi))
+        }
+    };
+    let saved = |size: u64, lo: u64, hi: u64| {
+        let pct = |out: u64| {
+            if size == 0 {
+                0
+            } else {
+                ((size.saturating_sub(out)) as f64 / size as f64 * 100.0).round() as u64
+            }
+        };
+        if pct(hi) == pct(lo) {
+            format!("{}%", pct(lo))
+        } else {
+            format!("{}–{}%", pct(hi), pct(lo))
+        }
+    };
+    println!(
+        "{:<14} {:>6} {:>10}  {:<23} {:>8}",
+        "category", "files", "size", "estimated after", "saving"
+    );
+    let mut total = CategoryStats::default();
     for (cat, s) in &by_cat {
-        println!("{:<14} {:>7} {:>11}", cat, s.files, human_bytes(s.bytes));
+        println!(
+            "{:<14} {:>6} {:>10}  {:<23} {:>8}",
+            cat,
+            s.files,
+            human_bytes(s.bytes),
+            range(s.estimate_low, s.estimate_high),
+            saved(s.bytes, s.estimate_low, s.estimate_high)
+        );
+        total.files += s.files;
+        total.bytes += s.bytes;
+        total.estimate_low += s.estimate_low;
+        total.estimate_high += s.estimate_high;
     }
-    println!("(run `densify compress` to measure savings; inputs are never changed)");
+    println!(
+        "{:<14} {:>6} {:>10}  {:<23} {:>8}",
+        "total",
+        total.files,
+        human_bytes(total.bytes),
+        range(total.estimate_low, total.estimate_high),
+        saved(total.bytes, total.estimate_low, total.estimate_high)
+    );
+    println!(
+        "Photos are measured on samples; video and HEIC show typical ranges. \
+         `densify compress` measures and verifies every file (inputs are never changed)."
+    );
     Ok(())
 }
 

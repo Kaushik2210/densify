@@ -1,14 +1,21 @@
 import type { NextConfig } from "next";
 
-// In production the page may only talk to its own origin: images are compressed
-// in a Web Worker and never uploaded, and the CSP makes that checkable in devtools.
+// In production the page may only talk to its own origin, plus the densify
+// server when it lives elsewhere (NEXT_PUBLIC_DENSIFY_SERVER). Photos are
+// compressed in a Web Worker and never uploaded, and the CSP makes that
+// checkable in devtools.
+const server = process.env.NEXT_PUBLIC_DENSIFY_SERVER ? new URL(process.env.NEXT_PUBLIC_DENSIFY_SERVER).origin : "";
+const self = server ? `'self' ${server}` : "'self'";
 const csp = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
   "worker-src 'self' blob:",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' blob: data:",
-  "connect-src 'self'",
+  `img-src ${self} blob: data:`,
+  `connect-src ${self}`,
+  // Server downloads and its ZIP land in a hidden frame, via a form for the ZIP.
+  `frame-src ${self}`,
+  `form-action ${self}`,
   "object-src 'none'",
   "base-uri 'self'",
   "frame-ancestors 'none'",

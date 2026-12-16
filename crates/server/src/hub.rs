@@ -136,6 +136,22 @@ pub struct ExtraOutput {
     pub pair: bool,
 }
 
+/// A before/after pair for the comparison, as stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    /// Seconds into the video; none for a photo.
+    pub at: Option<f64>,
+}
+
+/// A before/after pair, as the results page fetches it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FrameView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
+    pub before: String,
+    pub after: String,
+}
+
 /// One downloadable result.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OutputView {
@@ -199,6 +215,9 @@ pub struct JobView {
     /// Live Photo's video, a split Motion Photo's video).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<OutputView>,
+    /// Before/after images to compare, once done (PNG).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<FrameView>,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
@@ -220,6 +239,17 @@ impl JobView {
             .ok_or_else(|| anyhow::anyhow!("unknown job kind {:?}", row.kind))?;
         let done = status == Status::Done;
         let extra: Vec<ExtraOutput> = serde_json::from_str(&row.extra_outputs)?;
+        let stored: Vec<Frame> = serde_json::from_str(&row.frames)?;
+        let frames = stored
+            .into_iter()
+            .filter(|_| done)
+            .enumerate()
+            .map(|(n, f)| FrameView {
+                at: f.at,
+                before: format!("/api/jobs/{id}/frames/{n}/before"),
+                after: format!("/api/jobs/{id}/frames/{n}/after"),
+            })
+            .collect();
         let mut outputs = Vec::new();
         if done && let Some(ext) = row.output_ext.as_deref() {
             let first =
@@ -269,6 +299,7 @@ impl JobView {
                 .filter(|_| done)
                 .map(|ext| download_name(row.name.as_deref(), &id, ext)),
             outputs,
+            frames,
             created_at: row.created_at,
             started_at: row.started_at,
             finished_at: row.finished_at,
@@ -386,6 +417,7 @@ mod tests {
             options: "{}".into(),
             pair_name: None,
             extra_outputs: "[]".into(),
+            frames: "[]".into(),
         }
     }
 

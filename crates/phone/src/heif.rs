@@ -592,3 +592,76 @@ fn parse_property(data: &[u8], b: BoxRef) -> Result<Property> {
         _ => Property::Other(b.kind),
     })
 }
+
+/// Why a HEIC Motion Photo is left as it is.
+pub const MOTION_HEIC: &str = "a HEIC Motion Photo: densify rebuilds JPEG Motion Photos, \
+     not HEIC ones yet, and converting it would drop its video";
+
+/// Why this HEIC can't be converted without losing something, if it can't.
+/// Cheap: reads the structure only.
+pub fn blocker(data: &[u8]) -> Option<String> {
+    if crate::classify::heic_motion(data) {
+        return Some(MOTION_HEIC.into());
+    }
+    if let Ok(top) = crate::bmff::top_level(data)
+        && let Some(b) = top
+            .iter()
+            .skip(1)
+            .find(|b| !matches!(&b.kind, b"meta" | b"mdat" | b"free" | b"skip" | b"idat"))
+    {
+        return Some(format!(
+            "it holds a top-level '{}' box densify doesn't know, which converting would drop",
+            crate::bmff::fourcc(&b.kind)
+        ));
+    }
+    match Heif::parse(data) {
+        Ok(h) => heif_blocker(&h),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+pub(crate) fn heif_blocker(h: &Heif) -> Option<String> {
+    let primary = h.item(h.primary).ok()?;
+    if !matches!(&primary.kind, b"hvc1" | b"grid") {
+        return Some(format!(
+            "its main image is coded as '{}', not HEVC",
+            crate::bmff::fourcc(&primary.kind)
+        ));
+    }
+    if h.has_tone_map() {
+        return Some(
+            "it has an HDR gain map, which densify can't carry into JPEG XL yet; \
+             converting would lose its HDR look"
+                .into(),
+        );
+    }
+    let mut aux: Vec<&str> = h
+        .auxiliary()
+        .iter()
+        .map(|(_, urn)| describe_aux(urn))
+        .collect();
+    aux.dedup();
+    if !aux.is_empty() {
+        let what = aux.join(" and ");
+        return Some(if what.contains("gain map") {
+            format!(
+                "it has {what}, which densify can't carry into JPEG XL yet; converting would lose its HDR look"
+            )
+        } else {
+            format!("it has {what}, which densify can't carry into JPEG XL yet")
+        });
+    }
+    let unknown = h.unknown_essentials(h.primary);
+    if !unknown.is_empty() {
+        return Some(format!(
+            "it uses image properties densify doesn't understand ({})",
+            unknown.join(", ")
+        ));
+    }
+    if let (_, Some(Colour::Nclx { transfer, .. })) = h.colour(h.primary)
+        && matches!(transfer, 16 | 18)
+    {
+        return Some("it's an HDR (PQ/HLG) photo; densify doesn't convert HDR stills yet".into());
+    }
+    None
+}

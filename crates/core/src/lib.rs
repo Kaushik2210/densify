@@ -3,9 +3,11 @@
 //! - [`kind`] identifies media by magic bytes, never by extension.
 //! - [`manifest`] is the persisted, resumable record of a job.
 //! - [`verify`] holds the checks every output must pass before it is marked done.
+//! - [`estimate`] has the typical sizes the analyze step shows for video and HEIC.
 //! - [`paths`] keeps output paths inside their output directory and away from inputs.
 
 pub mod error;
+pub mod estimate;
 pub mod kind;
 pub mod manifest;
 pub mod paths;

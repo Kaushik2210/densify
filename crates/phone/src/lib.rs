@@ -8,6 +8,7 @@
 pub mod bmff;
 pub mod classify;
 mod error;
+pub mod estimate;
 pub mod heif;
 pub mod hevc;
 pub mod live;
