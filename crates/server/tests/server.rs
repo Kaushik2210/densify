@@ -408,6 +408,59 @@ async fn uploads_speak_tus_and_refuse_what_is_not_video() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_web_app_is_served_with_its_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "<h1>densify</h1>").unwrap();
+    std::fs::write(web.path().join("404.html"), "<h1>not here</h1>").unwrap();
+    std::fs::create_dir_all(web.path().join("about")).unwrap();
+    std::fs::write(web.path().join("about/index.html"), "<h1>about</h1>").unwrap();
+    std::fs::create_dir_all(web.path().join("_next/static/chunks")).unwrap();
+    std::fs::write(web.path().join("_next/static/chunks/app-1f2e.js"), "1").unwrap();
+    let srv = server(dir.path(), &[("STATIC_DIR", web.path().to_str().unwrap())]).await;
+    let get = |path: &'static str| http(srv.addr(), "GET", path, &[], b"");
+
+    let page = get("/").await;
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body, b"<h1>densify</h1>");
+    let csp = page.header("content-security-policy").expect("a CSP");
+    assert!(csp.contains("connect-src 'self';"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(page.header("cache-control"), Some("no-cache"));
+    assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
+
+    let about = get("/about/").await;
+    assert_eq!(
+        (about.status, about.body.as_slice()),
+        (200, &b"<h1>about</h1>"[..])
+    );
+
+    let chunk = get("/_next/static/chunks/app-1f2e.js").await;
+    assert_eq!(chunk.status, 200);
+    assert!(chunk.header("cache-control").unwrap().contains("immutable"));
+
+    let missing = get("/nope").await;
+    assert_eq!(
+        (missing.status, missing.body.as_slice()),
+        (404, &b"<h1>not here</h1>"[..])
+    );
+    assert!(missing.header("content-security-policy").is_some());
+    assert_eq!(get("/../Cargo.toml").await.status, 404);
+
+    // The API keeps its own answers, without the page's CSP.
+    let info = get("/api/info").await;
+    assert_eq!(info.status, 200);
+    assert!(info.header("content-security-policy").is_none());
+    let unknown = get("/api/jobs/not-a-uuid").await;
+    assert_eq!(unknown.status, 404);
+    assert!(
+        unknown.json()["error"].is_string(),
+        "the API's own error, not the 404 page"
+    );
+    srv.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn browsers_from_other_origins_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let srv = server(dir.path(), &[]).await;

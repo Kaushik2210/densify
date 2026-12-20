@@ -1,12 +1,94 @@
 # densify
 
-Shrink images and videos — including multi-hour videos and phone camera media — to the
-smallest size that keeps their content. Rust core, web app + CLI. **Work in progress.**
+Shrink photos and videos — including multi-hour videos and phone camera media — to the
+smallest size that keeps their content, and prove it: every output is decoded and checked
+before you get it, and anything that isn't smaller stays as it was.
 
-Status: milestone 7 of 8. Images work in the CLI and in the browser (`web/`). Video and
-phone media (HEIC, Live Photos, Motion Photos, Dolby Vision) work in the CLI, and in the web
-app through the HTTP server (`densify-server`). Still to come: Docker, CI, end-to-end tests
-and benchmarks.
+- **Photos** (JPEG, PNG, TIFF, BMP, WebP) become JPEG XL **in your browser**, in Web Workers
+  running the Rust code compiled to wasm. They are never uploaded.
+- **Videos** become AV1 (SVT-AV1, 10-bit, film grain synthesis) at a measured VMAF target,
+  encoded scene by scene in parallel and resumable after a restart. Exact mode only remuxes.
+- **Phone media**: HEIC, iPhone Live Photos (the link between still and video is kept and
+  checked), Android Motion Photos (rebuilt as one valid file, or split), Dolby Vision (left
+  alone unless you opt in).
+- Two modes: **exact** (bit-exact recovery: a JPEG comes back byte for byte from its JPEG XL)
+  and **visual** (visually lossless, with the SSIMULACRA2 or VMAF score recorded).
+- A web app, an HTTP server for the heavy work, and a CLI for whole libraries, all on the
+  same Rust core.
+
+## Run it
+
+```sh
+docker compose up
+```
+
+Then open http://localhost:8080. The image holds the server, the web app and an ffmpeg with
+SVT-AV1 and libvmaf; job data lives in the `densify-data` volume. For a whole library on disk,
+use the CLI instead (see [Build and test](#build-and-test)).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph browser["Browser"]
+    app["Next.js app<br/>(static export)"]
+    workers["Web Workers<br/>densify-wasm"]
+    app -- "photos" --> workers
+  end
+  subgraph server["densify-server (Axum)"]
+    api["HTTP API<br/>tus uploads, jobs, SSE, ZIP"]
+    queue[("SQLite<br/>job queue")]
+    pool["worker pool"]
+    api --> queue --> pool
+  end
+  cli["densify CLI"]
+  app -- "videos and phone media<br/>(tus, resumable)" --> api
+  api -- "progress (SSE),<br/>results" --> app
+  subgraph crates["Rust crates"]
+    image["image<br/>JPEG XL, SSIMULACRA2<br/>(also wasm32)"]
+    video["video<br/>scene chunks,<br/>VMAF-targeted CRF"]
+    phone["phone<br/>HEIC, Live Photos,<br/>Motion Photos"]
+    core["core<br/>manifest, verification,<br/>safety rules"]
+  end
+  workers --> image
+  pool --> video
+  pool --> phone
+  cli --> image
+  cli --> video
+  cli --> phone
+  image --> core
+  video --> core
+  phone --> core
+  video --> ffmpeg[["ffmpeg<br/>SVT-AV1, libvmaf"]]
+  phone --> ffmpeg
+```
+
+| Crate / folder | |
+|---|---|
+| `crates/core` | job manifest, verification records, the rules every output must pass |
+| `crates/image` | JPEG XL encode/decode, SSIMULACRA2; compiles to `wasm32-unknown-unknown` |
+| `crates/video` | ffmpeg pipeline: probing, scene chunks, CRF search on sampled frames, concat, mux |
+| `crates/phone` | HEIF parsing, Live Photo pairing and linking, Motion Photo split/rebuild |
+| `crates/wasm` | wasm-bindgen wrapper around `crates/image` for the browser |
+| `crates/server` | Axum API, tus uploads, SQLite job queue, SSE, sweeper; serves the web app |
+| `crates/cli` | `densify compress \| restore \| analyze \| resume \| report` |
+| `web/` | Next.js (App Router, TypeScript, Tailwind), exported as static files |
+| `bench/` | benchmark corpus and runner |
+
+## Privacy model
+
+- **Photos never leave the device.** They are compressed in the page; the server refuses
+  plain photos even if something sent one. The page's Content-Security-Policy only lets it
+  talk to its own origin and the densify server it was built for, so this is checkable in the
+  browser's devtools, and the end-to-end tests assert that compressing photos sends nothing.
+- **Video and phone media go to the server you point the app at** — yours when self-hosted.
+  There they are stored under random UUIDv4 names, which are the only way to reach a job;
+  inputs are deleted when the job finishes and results 15 minutes after their download, or
+  after 24 hours at the latest. Logs never contain file names or metadata.
+- No accounts, no analytics, no third-party requests: fonts, scripts and the codec are all
+  served by densify itself.
+- **Strip GPS location** removes locations from outputs (EXIF, XMP and video location tags);
+  originals are never touched.
 
 ## Guarantees (enforced in `densify-core`)
 
@@ -20,6 +102,33 @@ and benchmarks.
 - Outputs keep the original's modification time and metadata.
 - The job manifest is saved atomically as work progresses, so `densify resume` picks up where
   a job stopped.
+
+## Benchmarks
+
+Made by `node bench/corpus.mjs && node bench/run.mjs`, which also writes
+[bench/results.md](bench/results.md) and the About page's table. Visual mode keeps the
+smallest candidate that passes its check, so a visual row can show bit-exact results when
+lossless recompression beat every lossy encode.
+
+<!-- bench:start -->
+Measured 2026-12-16 with densify 0.1.0 and ffmpeg version 9.0.1-full_build-www.gyan.dev on 13th Gen Intel(R) Core(TM) i7-1360P (16 threads), Windows_NT x64; default settings (visual: distance 1.0, VMAF 95, which a chunk may miss by up to 0.5). A file whose output is not smaller is left unchanged and counted at its original size. Corpus: the Kodak suite (24 photos, as PNG and as JPEG) and three synthetic 10-second 720p clips, made by `node bench/corpus.mjs`. The clips are generated, so their savings say little about real footage.
+
+**Photos**
+
+| Set | Files | Mode | Before | After | Saved | Quality | Time |
+|---|--:|---|--:|--:|--:|---|--:|
+| Kodak, JPEG | 24 | exact | 2.0 MB | 1.8 MB | 10.4% | bit-exact | 1.4 s |
+| Kodak, JPEG | 24 | visual | 2.0 MB | 1.8 MB | 10.4% | bit-exact | 7.8 s |
+| Kodak, PNG | 24 | exact | 15.4 MB | 10.5 MB | 31.8% | pixel-exact | 54.9 s |
+| Kodak, PNG | 24 | visual | 15.4 MB | 2.2 MB | 85.5% | SSIMULACRA2 ≥ 83.9 (mean 85.7) | 44.0 s |
+
+**Video**
+
+| Set | Files | Mode | Before | After | Saved | Quality | Time |
+|---|--:|---|--:|--:|--:|---|--:|
+| Synthetic 720p H.264 | 3 | exact | 44.4 MB | 44.4 MB | 0.0% | 3 of 3 left unchanged | 7.1 s |
+| Synthetic 720p H.264 | 3 | visual | 44.4 MB | 30.8 MB | 30.5% | VMAF ≥ 94.8 (mean 94.8); 1 of 3 left unchanged | 188.6 s |
+<!-- bench:end -->
 
 ## Images
 
@@ -218,6 +327,11 @@ Configuration (environment variables):
 SELF_HOSTED=true cargo run --release -p densify-server
 ```
 
+With `STATIC_DIR` pointing at the web app's static export (`web/out`), the server also serves
+the pages, from the same origin as the API, with their security headers
+(Content-Security-Policy, `frame-ancestors 'none'`, `no-referrer`, `nosniff`). That is how the
+Docker image runs.
+
 ## Web app
 
 `web/` is a Next.js app with three pages:
@@ -236,12 +350,13 @@ SELF_HOSTED=true cargo run --release -p densify-server
 - **About** (`/about`): what exact and visual mean, why HEIC gains are small, the Live Photo,
   Motion Photo and Dolby Vision caveats, the privacy model, and benchmarks.
 
-In production the Content-Security-Policy only allows requests to the page's own origin and,
-when it lives elsewhere, the densify server named by `NEXT_PUBLIC_DENSIFY_SERVER` (in
-development the app looks for one at `http://localhost:8080`). The server's `ALLOWED_ORIGIN`
-must name the web app. Without a server, photos still work and the page says how to start one.
-Needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` at the version in
-`Cargo.lock`.
+`npm run build` writes a static export to `web/out`. Its pages carry their
+Content-Security-Policy as a `<meta>` tag, so it holds wherever they are hosted: requests may
+only go to the page's own origin and, when the API lives elsewhere, the densify server named
+by `NEXT_PUBLIC_DENSIFY_SERVER` at build time (in development the app looks for one at
+`http://localhost:8080`). That server's `ALLOWED_ORIGIN` must then name the web app. Without a
+server, photos still work and the page says how to start one. `NEXT_PUBLIC_SOURCE_URL` adds a
+link to the source code to the footer (see [License](#license)).
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -250,23 +365,74 @@ cd web
 npm install
 npm run wasm     # build the codec into src/wasm
 npm test         # wasm round trips (same checks as native) + helpers
-npm run dev
+npm run dev      # with `cargo run -p densify-server` alongside for video
 ```
 
-## Build
+An export built on Windows writes Next.js's link-prefetch files into folders instead of flat
+files ([vercel/next.js#92339](https://github.com/vercel/next.js/issues/92339)), so its
+prefetches return 404 and navigation fetches pages on click instead. Builds on Linux, such as
+the Docker image and CI, are not affected.
+
+## Deploying
+
+- **Images work anywhere.** They run in the visitor's browser, so `web/out` can be served by
+  any static host or CDN. Build it with `NEXT_PUBLIC_DENSIFY_SERVER=https://api.example.com`
+  to send video there, and set that server's `ALLOWED_ORIGIN` to the site's origin. If the
+  host can set headers, add `frame-ancestors 'none'` (a `<meta>` policy can't).
+- **Video needs a CPU-heavy machine.** SVT-AV1 and the VMAF measurements behind the CRF
+  search use every core for a long time; see the benchmark times above, and expect far more
+  for long or 4K footage. Use a compute-optimized instance with many cores and fast local
+  disk for `DATA_DIR` (uploads, chunks and results are streamed from disk, so memory needs
+  stay modest). Keep `WORKERS=1` unless you have cores to spare; `CHUNK_WORKERS` and `PRESET`
+  trade speed for size.
+- **One container** does both: `docker build -t densify .`, then
+  `docker run -p 8080:8080 -v densify-data:/data densify`. Set `ALLOWED_ORIGIN` to the URL
+  people use; leave `SELF_HOSTED` off for a public instance so the upload, length and storage
+  limits apply.
+- **Behind a reverse proxy**: set `TRUST_PROXY=true` so rate limits see client addresses,
+  allow request bodies of at least 64 MiB (the size of each upload chunk), and give
+  `/api/jobs/*/events` long read timeouts (the server already asks proxies not to buffer it).
+- **Source link**: a public deployment must offer its source (AGPL-3.0). Build with
+  `--build-arg NEXT_PUBLIC_SOURCE_URL=https://…` (or `DENSIFY_SOURCE_URL` with compose) and
+  the footer links to it.
+
+## Build and test
 
 ```sh
-cargo test --workspace
+cargo test --workspace --features densify-phone/testkit
+cargo clippy --workspace --all-targets --features densify-phone/testkit -- -D warnings
 cargo run -p densify-cli -- analyze ~/Pictures
 cargo run -p densify-cli -- compress ~/Pictures --out ./densify-out --mode exact
 ```
 
-The video and server tests generate clips with ffmpeg; without a suitable ffmpeg they pass
-and say they were skipped.
+The video, phone and server tests generate their media with ffmpeg (libx264/libx265 for the
+synthetic phone files); without a suitable ffmpeg they pass and say they were skipped.
+
+The web app:
+
+```sh
+cd web
+npm run typecheck && npm run lint && npm test
+npm run wasm && npm run build   # static export in web/out
+npx playwright install chromium
+npm run e2e
+```
+
+The end-to-end tests start `densify-server` on the static export (`cargo run`, or
+`DENSIFY_SERVER_BIN`), as the Docker image does, and check that photos are compressed and
+downloaded without any upload, that an exact-mode JPEG restores byte for byte, and that a
+video is uploaded, compressed on the server and downloaded. Set `PLAYWRIGHT_CHANNEL=msedge`
+(or `chrome`) to use an installed browser instead.
+
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with `-D warnings` (native and wasm32),
+the Rust tests on Linux, Windows and macOS, the wasm and web builds with ESLint and the
+TypeScript check, the Playwright tests, and a Docker build with a smoke test of the image.
 
 On Windows, if the checkout lives under a long path, set `CARGO_TARGET_DIR` to a short
 directory to avoid the linker's path-length limit (LNK1104).
 
 ## License
 
-AGPL-3.0-or-later (required by `jxl-encoder`).
+AGPL-3.0-or-later (required by `jxl-encoder`); see [LICENSE](LICENSE). If you host densify for
+others, the AGPL asks you to offer them its source: set `NEXT_PUBLIC_SOURCE_URL` when building
+the web app and every page links to it in the footer.

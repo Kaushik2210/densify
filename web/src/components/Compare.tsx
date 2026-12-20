@@ -20,7 +20,8 @@ const MAX_SIDE = 4096;
 type Pair = { before: ImageBitmap | null; after: ImageBitmap; width: number; height: number; scale: number };
 
 function useDecoded(source: CompareSource | null) {
-  const [state, setState] = useState<{ pair?: Pair; error?: string }>({});
+  // Tagged with its source, so a new source starts out empty.
+  const [state, setState] = useState<{ of?: CompareSource; pair?: Pair; error?: string }>({});
   useEffect(() => {
     if (source?.kind !== "image") return;
     let live = true;
@@ -29,7 +30,6 @@ function useDecoded(source: CompareSource | null) {
       p?.before?.close();
       p?.after.close();
     };
-    setState({});
     (async () => {
       const d = await source.decode(source.result);
       const scale = Math.min(1, MAX_SIDE / Math.max(d.width, d.height));
@@ -39,15 +39,15 @@ function useDecoded(source: CompareSource | null) {
       // TIFF and a few others can't be shown by browsers: then only the result is.
       const before = await createImageBitmap(source.original, { ...size, resizeQuality: "high" }).catch(() => null);
       made = { before, after, width: size.resizeWidth, height: size.resizeHeight, scale };
-      if (live) setState({ pair: made });
+      if (live) setState({ of: source, pair: made });
       else close(made);
-    })().catch((e: unknown) => live && setState({ error: String(e instanceof Error ? e.message : e) }));
+    })().catch((e: unknown) => live && setState({ of: source, error: String(e instanceof Error ? e.message : e) }));
     return () => {
       live = false;
       close(made);
     };
   }, [source]);
-  return state;
+  return state.of === source ? state : {};
 }
 
 function Bitmap({ bitmap, label }: { bitmap: ImageBitmap; label: string }) {

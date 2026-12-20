@@ -16,6 +16,7 @@ mod store;
 mod sweep;
 mod tus;
 mod util;
+mod web;
 mod worker;
 mod zip;
 
@@ -44,7 +45,6 @@ use tower_governor::GovernorLayer;
 use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::key_extractor::{KeyExtractor, PeerIpKeyExtractor, SmartIpKeyExtractor};
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info, warn};
@@ -382,7 +382,7 @@ fn router(state: &AppState) -> Result<(Router, Vec<JoinHandle<()>>)> {
 
     let mut app = api;
     if let Some(dir) = &cfg.static_dir {
-        app = app.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true));
+        app = app.merge(web::router(dir));
     }
     // Log the route template ("/api/jobs/{id}"), never the URL: it holds IDs.
     let trace = TraceLayer::new_for_http()

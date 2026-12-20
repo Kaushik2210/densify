@@ -1,0 +1,17 @@
+# Only what the image builds from: Cargo.toml, Cargo.lock, rustfmt.toml,
+# crates/, vendor/ and web/.
+*
+!Cargo.toml
+!Cargo.lock
+!rustfmt.toml
+!crates/
+!vendor/
+!web/
+web/node_modules
+web/.next
+web/out
+web/src/wasm
+web/test-results
+web/playwright-report
+**/*.densify-tmp
+web/e2e/.media

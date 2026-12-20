@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_VERSION: "1.100"
+  NODE_VERSION: "22"
+  # Must match the wasm-bindgen crate in Cargo.lock (and the Dockerfile).
+  WASM_BINDGEN_VERSION: "0.2.130"
+  # The ffmpeg the Docker image ships, used by the Linux tests and e2e too.
+  FFMPEG_IMAGE: mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138
+
+jobs:
+  lint:
+    name: rustfmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c clippy,rustfmt -t wasm32-unknown-unknown
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --features densify-phone/testkit --locked -- -D warnings
+      - name: clippy (wasm32)
+        run: cargo clippy -p densify-wasm -p densify-image -p densify-core --target wasm32-unknown-unknown --locked -- -D warnings
+
+  test:
+    name: tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      # Tests that need ffmpeg (or a feature it lacks) pass and say they were
+      # skipped, so each OS runs as many as its ffmpeg allows. Linux gets the
+      # image's build, which has everything.
+      - name: ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          id=$(docker create "$FFMPEG_IMAGE" -version)
+          docker cp "$id:/ffmpeg" "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          docker cp "$id:/ffprobe" "$RUNNER_TEMP/ffmpeg/ffprobe"
+          docker rm "$id"
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+      - name: ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg-full -y --no-progress
+      - name: ffmpeg features
+        shell: bash
+        run: |
+          ffmpeg -hide_banner -version | head -1
+          ffmpeg -hide_banner -encoders | grep -E 'libsvtav1|libx26[45]' || true
+          ffmpeg -hide_banner -filters | grep -E 'libvmaf' || true
+      - run: cargo test --workspace --features densify-phone/testkit --locked
+
+  wasm:
+    name: wasm build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal -t wasm32-unknown-unknown
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: true
+      - name: wasm-bindgen
+        run: |
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
+            cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked --force
+          fi
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: node web/scripts/build-wasm.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wasm
+          path: web/src/wasm
+          if-no-files-found: error
+
+  web:
+    name: web build, lint and tests
+    needs: wasm
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: wasm
+          path: web/src/wasm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-out
+          path: web/out
+          if-no-files-found: error
+
+  e2e:
+    name: end-to-end (Playwright)
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p densify-server --locked
+      - name: ffmpeg
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          id=$(docker create "$FFMPEG_IMAGE" -version)
+          docker cp "$id:/ffmpeg" "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          docker cp "$id:/ffprobe" "$RUNNER_TEMP/ffmpeg/ffprobe"
+          docker rm "$id"
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-out
+          path: web/out
+      - working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - working-directory: web
+        run: npm run e2e
+        env:
+          DENSIFY_SERVER_BIN: ${{ github.workspace }}/target/debug/densify-server
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report
+            web/test-results
+          retention-days: 7
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: densify:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run -d --name densify -p 8080:8080 densify:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8080/api/info > info.json && break
+            sleep 1
+          done
+          cat info.json
+          # The image's ffmpeg must do both modes: SVT-AV1, libvmaf, streamhash.
+          jq -e '.modes | index("exact") and index("visual")' info.json
+          curl -fsS http://localhost:8080/ | grep -q 'Make photos and videos smaller'
+          curl -fsSI http://localhost:8080/about/ | grep -qi '^content-security-policy:'
+      - if: always()
+        run: docker logs densify || true

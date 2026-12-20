@@ -52,10 +52,11 @@ export default function About() {
         </p>
         <p>
           <strong>Visual</strong> keeps what you can see, not every bit. Photos are encoded at a Butteraugli distance (1.0
-          by default) and scored with SSIMULACRA2, where 90 and above is hard to tell apart from the original at normal
-          viewing. Video is encoded to AV1 with SVT-AV1, scene by scene, to a VMAF target (95 by default), and the whole
-          result is measured again. Visually lossless is a claim about viewing, not about pixels: zoom far in on a flat sky
-          and you may find differences.
+          by default) and scored with SSIMULACRA2. At 1.0 photos typically score about 85: on that metric&apos;s scale,
+          no difference an average viewer notices when the two are compared in place at 1:1. A score of 90 also passes
+          a flicker test; a distance of 0.5 gets there, at a larger size. Video is encoded to AV1 with SVT-AV1, scene by
+          scene, to a VMAF target (95 by default), and the whole result is measured again. Visually lossless is a claim
+          about viewing, not about pixels: zoom far in on a flat sky and you may find differences.
         </p>
         <p>
           In both modes, if a result isn&apos;t smaller by at least the margin you set, or fails its check, you get the
@@ -133,12 +134,12 @@ export default function About() {
                       <th scope="row" className="py-2 pr-3 text-left font-sans font-normal">
                         {r.set} ({r.files})
                       </th>
-                      <td className="py-2 pr-3">{r.mode}</td>
-                      <td className="py-2 pr-3">{formatBytes(r.before)}</td>
-                      <td className="py-2 pr-3">{formatBytes(r.after)}</td>
-                      <td className="py-2 pr-3">{formatSaved(r.before, r.after)}</td>
-                      <td className="py-2 pr-3">{r.quality}</td>
-                      <td className="py-2 pr-3">{r.seconds.toFixed(1)} s</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{r.mode}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{formatBytes(r.before)}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{formatBytes(r.after)}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{formatSaved(r.before, r.after)}</td>
+                      <td className="min-w-48 py-2 pr-3">{r.quality}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{r.seconds.toFixed(1)} s</td>
                     </tr>
                   ))}
                 </tbody>

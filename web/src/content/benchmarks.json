@@ -1,6 +1,61 @@
 {
-  "measured": null,
-  "machine": null,
-  "corpus": null,
-  "rows": []
+  "measured": "2026-12-16",
+  "machine": "13th Gen Intel(R) Core(TM) i7-1360P (16 threads), Windows_NT x64",
+  "corpus": "the Kodak suite (24 photos, as PNG and as JPEG) and three synthetic 10-second 720p clips",
+  "rows": [
+    {
+      "set": "Kodak, JPEG",
+      "files": 24,
+      "mode": "exact",
+      "before": 1971372,
+      "after": 1765439,
+      "quality": "bit-exact",
+      "seconds": 1.4
+    },
+    {
+      "set": "Kodak, JPEG",
+      "files": 24,
+      "mode": "visual",
+      "before": 1971372,
+      "after": 1765439,
+      "quality": "bit-exact",
+      "seconds": 7.8
+    },
+    {
+      "set": "Kodak, PNG",
+      "files": 24,
+      "mode": "exact",
+      "before": 15394305,
+      "after": 10503242,
+      "quality": "pixel-exact",
+      "seconds": 54.9
+    },
+    {
+      "set": "Kodak, PNG",
+      "files": 24,
+      "mode": "visual",
+      "before": 15394305,
+      "after": 2235746,
+      "quality": "SSIMULACRA2 ≥ 83.9 (mean 85.7)",
+      "seconds": 44
+    },
+    {
+      "set": "Synthetic 720p H.264",
+      "files": 3,
+      "mode": "exact",
+      "before": 44386071,
+      "after": 44386071,
+      "quality": "3 of 3 left unchanged",
+      "seconds": 7.1
+    },
+    {
+      "set": "Synthetic 720p H.264",
+      "files": 3,
+      "mode": "visual",
+      "before": 44386071,
+      "after": 30835862,
+      "quality": "VMAF ≥ 94.8 (mean 94.8); 1 of 3 left unchanged",
+      "seconds": 188.6
+    }
+  ]
 }

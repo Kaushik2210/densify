@@ -30,7 +30,6 @@ impl Range {
             high: at(hi),
         }
     }
-
 }
 
 impl std::ops::Add for Range {

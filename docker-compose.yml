@@ -1,0 +1,24 @@
+# Local run: `docker compose up`, then open http://localhost:8080.
+#
+# Photos are compressed in your browser and never uploaded; videos and phone
+# media go to the server in this container. SELF_HOSTED lifts the hosted demo's
+# size and length limits. See "Server" in the README for every setting.
+services:
+  densify:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_SOURCE_URL: ${DENSIFY_SOURCE_URL:-}
+    image: densify:local
+    ports:
+      - "8080:8080"
+    environment:
+      SELF_HOSTED: "true"
+      ALLOWED_ORIGIN: http://localhost:8080
+      RUST_LOG: info,sqlx=warn
+    volumes:
+      - densify-data:/data
+    restart: unless-stopped
+
+volumes:
+  densify-data:

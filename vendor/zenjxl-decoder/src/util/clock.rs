@@ -17,7 +17,4 @@ impl Instant {
     pub fn elapsed(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
-    pub fn duration_since(&self, _earlier: Instant) -> std::time::Duration {
-        std::time::Duration::ZERO
-    }
 }

@@ -1,6 +1,10 @@
 import type { Metadata, Viewport } from "next";
 import { SiteHeader } from "@/components/SiteHeader";
+import { contentSecurityPolicy } from "@/lib/csp";
 import "./globals.css";
+
+/** Where this build's source lives. AGPL-3.0 asks a hosted copy to offer it. */
+const SOURCE = process.env.NEXT_PUBLIC_SOURCE_URL;
 
 export const metadata: Metadata = {
   title: "densify — smaller photos and videos, same content",
@@ -20,6 +24,12 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
+      {process.env.NODE_ENV === "production" && (
+        <head>
+          <meta httpEquiv="Content-Security-Policy" content={contentSecurityPolicy()} />
+          <meta name="referrer" content="no-referrer" />
+        </head>
+      )}
       <body className="min-h-dvh antialiased">
         <a
           href="#main"
@@ -33,7 +43,16 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             {children}
           </main>
           <footer className="flex flex-wrap justify-between gap-2 border-t border-border py-5 text-sm text-muted">
-            <span>Open source, AGPL-3.0. Every output is decoded and checked before you get it.</span>
+            <span>
+              {SOURCE ? (
+                <a href={SOURCE} className="underline hover:text-text">
+                  Source code
+                </a>
+              ) : (
+                "Open source"
+              )}
+              , AGPL-3.0. Every output is decoded and checked before you get it.
+            </span>
             <span>
               Whole libraries: the <code className="font-mono">densify</code> CLI.
             </span>

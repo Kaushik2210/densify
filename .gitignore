@@ -6,3 +6,4 @@
 *.densify-tmp
 /densify-out
 /.claude
+/bench/corpus

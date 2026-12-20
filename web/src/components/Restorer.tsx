@@ -22,7 +22,7 @@ export function Restorer() {
   const onDownload = useCallback((it: Item, n: number) => batch.download(it, n), [batch]);
   const { items, codec } = view;
   const o = useMemo(() => outcome(items), [items]);
-  const focusOn = useFocusAfter(items.length);
+  const focusOn = useFocusAfter();
   const clear = useCallback(() => {
     batch.clear();
     focusOn("[data-drop-primary]");

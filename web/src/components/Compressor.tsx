@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type Item, isWaiting, outcome, plan, summarize, totals } from "@/lib/batch";
 import type { Picked } from "@/lib/collect";
 import { getBatch, type View } from "@/lib/engine";
@@ -15,6 +15,7 @@ import { FileList } from "./FileList";
 import { DownloadIcon, Spinner } from "./Icons";
 import { SettingsPanel } from "./Settings";
 
+const noSubscribe = () => () => {};
 const EMPTY: View = { items: [], detecting: 0, codec: { state: "idle" } };
 
 const button =
@@ -27,7 +28,12 @@ export function Compressor() {
   const [view, setView] = useState<View>(EMPTY);
   const [settings, setSettings] = useState<Settings>(() => batch.getSettings());
   const [server, setServer] = useState<ServerInfo | null | undefined>(undefined);
-  const [host, setHost] = useState("");
+  // Only known in the browser: the page is prerendered without it.
+  const host = useSyncExternalStore(
+    noSubscribe,
+    () => (SERVER ? new URL(SERVER).host : window.location.host),
+    () => "",
+  );
   const [compare, setCompare] = useState<CompareSource | null>(null);
   const [zipping, setZipping] = useState(false);
   const [notice, setNotice] = useState("");
@@ -35,18 +41,27 @@ export function Compressor() {
   useEffect(() => batch.attach(setView), [batch]);
 
   const [checking, setChecking] = useState(false);
+  const found = useCallback(
+    (info: ServerInfo | null) => {
+      setServer(info);
+      batch.setServer(info);
+    },
+    [batch],
+  );
   const check = useCallback(async () => {
     setChecking(true);
     const info = await serverInfo();
     setChecking(false);
-    setServer(info);
-    batch.setServer(info);
-  }, [batch]);
+    found(info);
+  }, [found]);
 
   useEffect(() => {
-    setHost(SERVER ? new URL(SERVER).host : window.location.host);
-    void check();
-  }, [check]);
+    let live = true;
+    void serverInfo().then((info) => live && found(info));
+    return () => {
+      live = false;
+    };
+  }, [found]);
 
   const changeSettings = (s: Settings) => {
     setSettings(s);
@@ -71,7 +86,7 @@ export function Compressor() {
   const waiting = useMemo(() => plan(items), [items]);
   const o = useMemo(() => outcome(items), [items]);
 
-  const focusOn = useFocusAfter(o.started, items.length);
+  const focusOn = useFocusAfter();
   const start = useCallback(() => {
     batch.start();
     focusOn("#results-heading");
