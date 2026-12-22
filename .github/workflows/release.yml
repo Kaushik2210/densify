@@ -55,7 +55,18 @@ jobs:
             cp "target/${{ matrix.target }}/release/densify" "$name/"
             tar -czf "$name.tar.gz" "$name"
           fi
-          "$name/densify" --version || [ "${{ matrix.target }}" = x86_64-apple-darwin ]
+      # The Intel Mac build runs under Rosetta here.
+      - name: Try the packaged program on a photo
+        run: |
+          mkdir try && cd try
+          if [ "$RUNNER_OS" = Windows ]; then 7z x ../densify-*.zip; else tar -xzf ../densify-*.tar.gz; fi
+          densify=densify-${{ matrix.target }}/densify
+          "$densify" --version
+          mkdir in && cp ../docs/compare.jpg in/
+          "$densify" compress in -o exact --mode exact
+          "$densify" restore exact -o back
+          cmp in/compare.jpg "$(find back -name '*.jpg')"
+          "$densify" compress in -o visual
       - uses: actions/upload-artifact@v7
         with:
           name: densify-${{ matrix.target }}
