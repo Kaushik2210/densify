@@ -27,6 +27,7 @@ jobs:
   lint:
     name: rustfmt and clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain
@@ -46,6 +47,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain
@@ -83,6 +85,7 @@ jobs:
   wasm:
     name: wasm build
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain
@@ -111,6 +114,7 @@ jobs:
     name: web build, lint and tests
     needs: wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: web
@@ -140,6 +144,7 @@ jobs:
     name: end-to-end (Playwright)
     needs: web
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain
@@ -185,6 +190,7 @@ jobs:
   docker:
     name: Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -192,12 +198,13 @@ jobs:
         with:
           context: .
           load: true
-          tags: densify:ci
+          # The name docker-compose.yml gives it, so compose runs this build.
+          tags: densify:local
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Smoke test
         run: |
-          docker run -d --name densify -p 8080:8080 densify:ci
+          docker compose up -d --no-build
           for i in $(seq 1 30); do
             curl -fsS http://localhost:8080/api/info > info.json && break
             sleep 1
@@ -208,4 +215,4 @@ jobs:
           curl -fsS http://localhost:8080/ | grep -q 'Make photos and videos smaller'
           curl -fsSI http://localhost:8080/about/ | grep -qi '^content-security-policy:'
       - if: always()
-        run: docker logs densify || true
+        run: docker compose logs || true
