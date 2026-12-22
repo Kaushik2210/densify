@@ -34,18 +34,19 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY vendor ./vendor
 COPY crates ./crates
+# Downloaded into this layer, once: the wasm and server stages build at the same
+# time, and two cargos unpacking into one shared cache mount trip over each other.
+RUN cargo fetch --locked
 
 # The codec the browser runs: crates/wasm, as web/scripts/build-wasm.mjs builds it.
 FROM rust AS wasm
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=densify-wasm-target \
+RUN --mount=type=cache,target=/src/target,id=densify-wasm-target \
     cargo build -p densify-wasm --target wasm32-unknown-unknown --release --locked \
  && wasm-bindgen --target web --out-dir /wasm --omit-default-module-path \
     target/wasm32-unknown-unknown/release/densify_wasm.wasm
 
 FROM rust AS server
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=densify-server-target \
+RUN --mount=type=cache,target=/src/target,id=densify-server-target \
     cargo build -p densify-server --release --locked \
  && cp target/release/densify-server /densify-server
 
