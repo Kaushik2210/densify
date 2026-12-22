@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import benchmarks from "@/content/benchmarks.json";
 import { formatBytes, formatSaved } from "@/lib/format";
+import { PHOTOS_ONLY } from "@/lib/site";
 
 export const metadata: Metadata = {
   title: "How densify works — densify",
@@ -98,7 +99,8 @@ export default function About() {
         </p>
         <p>
           <strong>Video and phone media</strong> need tools a browser doesn&apos;t have (an AV1 encoder with VMAF, an HEVC
-          decoder), so they go to a densify server, and only after you press Start. There are no accounts and no analytics.
+          decoder), so they go to a densify server, and only after you press Start.
+          {PHOTOS_ONLY && " This site has no server, so it leaves them as they are."} There are no accounts and no analytics.
           A server deletes its copies once they expire (24 hours by default), 15 minutes after you download them, or when
           you clear the list. Run your own with <code className="font-mono text-text">docker compose up</code>, or skip the
           server entirely with the CLI.

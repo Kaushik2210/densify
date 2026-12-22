@@ -1,6 +1,7 @@
 "use client";
 import type { ReactNode } from "react";
 import type { Mode, Settings } from "@/lib/protocol";
+import { PHOTOS_ONLY } from "@/lib/site";
 
 const EFFORTS = [
   { value: 3, label: "Fast" },
@@ -10,9 +11,8 @@ const EFFORTS = [
 const GAINS = [0, 0.05, 0.1, 0.2];
 
 const MODE_HELP: Record<Mode, string> = {
-  visual:
-    "Smallest file that looks the same. Photos are scored with SSIMULACRA2, video is encoded to a VMAF target.",
-  exact: "Lossless. JPEGs come back byte-for-byte with Restore; video is repackaged without re-encoding.",
+  visual: `Smallest file that looks the same. Photos are scored with SSIMULACRA2${PHOTOS_ONLY ? "" : ", video is encoded to a VMAF target"}.`,
+  exact: `Lossless. JPEGs come back byte-for-byte with Restore${PHOTOS_ONLY ? "" : "; video is repackaged without re-encoding"}.`,
 };
 
 const select = "h-11 w-full rounded-md border border-border bg-surface px-3 text-sm";
@@ -140,105 +140,107 @@ export function SettingsPanel({ settings, onChange }: { settings: Settings; onCh
           <span>
             <span className="font-medium">Strip GPS location</span>
             <span id="gps-help" className="block text-xs text-muted">
-              Removes where photos and videos were taken. Everything else is kept.
+              Removes where {PHOTOS_ONLY ? "photos" : "photos and videos"} were taken. Everything else is kept.
             </span>
           </span>
         </label>
       </div>
 
-      <details className="group rounded-lg border border-border bg-surface">
-        <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 px-4 text-sm font-medium [&::-webkit-details-marker]:hidden">
-          <span>
-            Video and phone media
-            <span className="ml-2 font-normal text-muted">
-              VMAF {settings.vmaf}, Live Photos: {LIVE[settings.livePhoto].short}, Motion Photos:{" "}
-              {MOTION[settings.motionPhoto].short}, Dolby Vision: {DOLBY[settings.dolbyVision].short}
+      {!PHOTOS_ONLY && (
+        <details className="group rounded-lg border border-border bg-surface">
+          <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 px-4 text-sm font-medium [&::-webkit-details-marker]:hidden">
+            <span>
+              Video and phone media
+              <span className="ml-2 font-normal text-muted">
+                VMAF {settings.vmaf}, Live Photos: {LIVE[settings.livePhoto].short}, Motion Photos:{" "}
+                {MOTION[settings.motionPhoto].short}, Dolby Vision: {DOLBY[settings.dolbyVision].short}
+              </span>
             </span>
-          </span>
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            className="size-4 shrink-0 transition-transform group-open:rotate-180"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        </summary>
-        <div className="grid gap-x-6 gap-y-4 border-t border-border px-4 py-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className={exact ? "opacity-50" : undefined}>
-            <label htmlFor="vmaf" className="mb-1.5 flex justify-between gap-4 text-sm font-medium">
-              <span>Video quality (VMAF)</span>
-              <output htmlFor="vmaf" className="tabular font-mono text-muted">
-                {settings.vmaf}
-              </output>
-            </label>
-            <input
-              id="vmaf"
-              type="range"
-              min={90}
-              max={98}
-              step={1}
-              value={settings.vmaf}
-              disabled={exact}
-              onChange={(e) => set("vmaf", Number(e.target.value))}
-              aria-describedby="vmaf-help"
-              className="h-11 w-full cursor-pointer accent-[var(--accent)] disabled:cursor-not-allowed"
-            />
-            <p id="vmaf-help" className="text-xs text-muted">
-              95 is hard to tell from the original. Exact mode never re-encodes.
-            </p>
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              className="size-4 shrink-0 transition-transform group-open:rotate-180"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div className="grid gap-x-6 gap-y-4 border-t border-border px-4 py-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className={exact ? "opacity-50" : undefined}>
+              <label htmlFor="vmaf" className="mb-1.5 flex justify-between gap-4 text-sm font-medium">
+                <span>Video quality (VMAF)</span>
+                <output htmlFor="vmaf" className="tabular font-mono text-muted">
+                  {settings.vmaf}
+                </output>
+              </label>
+              <input
+                id="vmaf"
+                type="range"
+                min={90}
+                max={98}
+                step={1}
+                value={settings.vmaf}
+                disabled={exact}
+                onChange={(e) => set("vmaf", Number(e.target.value))}
+                aria-describedby="vmaf-help"
+                className="h-11 w-full cursor-pointer accent-[var(--accent)] disabled:cursor-not-allowed"
+              />
+              <p id="vmaf-help" className="text-xs text-muted">
+                95 is hard to tell from the original. Exact mode never re-encodes.
+              </p>
+            </div>
+            <Field id="live-photo" label="Live Photos" help={LIVE[settings.livePhoto].help}>
+              <select
+                id="live-photo"
+                value={settings.livePhoto}
+                onChange={(e) => set("livePhoto", e.target.value as Settings["livePhoto"])}
+                aria-describedby="live-photo-help"
+                className={select}
+              >
+                {Object.entries(LIVE).map(([v, o]) => (
+                  <option key={v} value={v}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field id="motion-photo" label="Motion Photos" help={MOTION[settings.motionPhoto].help}>
+              <select
+                id="motion-photo"
+                value={settings.motionPhoto}
+                onChange={(e) => set("motionPhoto", e.target.value as Settings["motionPhoto"])}
+                aria-describedby="motion-photo-help"
+                className={select}
+              >
+                {Object.entries(MOTION).map(([v, o]) => (
+                  <option key={v} value={v}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field id="dolby-vision" label="Dolby Vision" help={DOLBY[settings.dolbyVision].help}>
+              <select
+                id="dolby-vision"
+                value={settings.dolbyVision}
+                onChange={(e) => set("dolbyVision", e.target.value as Settings["dolbyVision"])}
+                aria-describedby="dolby-vision-help"
+                className={select}
+              >
+                {Object.entries(DOLBY).map(([v, o]) => (
+                  <option key={v} value={v}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
           </div>
-          <Field id="live-photo" label="Live Photos" help={LIVE[settings.livePhoto].help}>
-            <select
-              id="live-photo"
-              value={settings.livePhoto}
-              onChange={(e) => set("livePhoto", e.target.value as Settings["livePhoto"])}
-              aria-describedby="live-photo-help"
-              className={select}
-            >
-              {Object.entries(LIVE).map(([v, o]) => (
-                <option key={v} value={v}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field id="motion-photo" label="Motion Photos" help={MOTION[settings.motionPhoto].help}>
-            <select
-              id="motion-photo"
-              value={settings.motionPhoto}
-              onChange={(e) => set("motionPhoto", e.target.value as Settings["motionPhoto"])}
-              aria-describedby="motion-photo-help"
-              className={select}
-            >
-              {Object.entries(MOTION).map(([v, o]) => (
-                <option key={v} value={v}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field id="dolby-vision" label="Dolby Vision" help={DOLBY[settings.dolbyVision].help}>
-            <select
-              id="dolby-vision"
-              value={settings.dolbyVision}
-              onChange={(e) => set("dolbyVision", e.target.value as Settings["dolbyVision"])}
-              aria-describedby="dolby-vision-help"
-              className={select}
-            >
-              {Object.entries(DOLBY).map(([v, o]) => (
-                <option key={v} value={v}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </div>
-      </details>
+        </details>
+      )}
     </section>
   );
 }

@@ -7,6 +7,8 @@ import type { NextConfig } from "next";
 // those headers there.
 const config: NextConfig = {
   output: "export",
+  // For a host that serves the site under a path, as GitHub Pages does.
+  basePath: process.env.BASE_PATH || undefined,
   // /about/ is written as about/index.html, which any static server finds.
   trailingSlash: true,
   images: { unoptimized: true },

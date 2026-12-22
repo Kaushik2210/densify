@@ -2,6 +2,7 @@
 // to save, and how it went. No DOM here, so the tests run it in Node.
 import { formatBytes } from "./format.ts";
 import { type Category, SERVER_CATEGORIES } from "./media.ts";
+import { PHOTOS_ONLY } from "./site.ts";
 import type { Basis, Settings } from "./protocol";
 import type { JobView, ServerInfo, ServerVerification } from "./server";
 
@@ -122,7 +123,7 @@ export function route(f: Facts, s: Settings, server: ServerInfo | null | undefin
   if (f.estimate?.basis === "kept") return { where: "none", why: f.estimate.note };
   if (server === undefined) return { where: "server", why: "checking for the densify server" };
   if (server === null) {
-    return { where: "none", why: "needs the densify server or CLI, and no server answered" };
+    return { where: "none", why: PHOTOS_ONLY ? "needs the densify app or CLI on your computer" : "needs the densify server or CLI, and no server answered" };
   }
   if (!server.modes.includes(s.mode)) {
     return {

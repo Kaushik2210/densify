@@ -1,15 +1,14 @@
 import type { Metadata, Viewport } from "next";
 import { SiteHeader } from "@/components/SiteHeader";
 import { contentSecurityPolicy } from "@/lib/csp";
+import { PHOTOS_ONLY, SOURCE } from "@/lib/site";
 import "./globals.css";
 
-/** Where this build's source lives. AGPL-3.0 asks a hosted copy to offer it. */
-const SOURCE = process.env.NEXT_PUBLIC_SOURCE_URL;
-
 export const metadata: Metadata = {
-  title: "densify — smaller photos and videos, same content",
-  description:
-    "Open-source media compressor. Photos are compressed to JPEG XL in your browser; video and phone media on a server you run. Every result is verified.",
+  title: PHOTOS_ONLY ? "densify — smaller photos, same content" : "densify — smaller photos and videos, same content",
+  description: PHOTOS_ONLY
+    ? "Open-source photo compressor. Photos become JPEG XL in your browser and are never uploaded. Every result is verified."
+    : "Open-source media compressor. Photos are compressed to JPEG XL in your browser; video and phone media on a server you run. Every result is verified.",
 };
 
 export const viewport: Viewport = {

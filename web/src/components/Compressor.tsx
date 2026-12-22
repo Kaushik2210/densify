@@ -8,6 +8,7 @@ import { CATEGORY_ORDER, SERVER_CATEGORIES } from "@/lib/media";
 import type { Settings } from "@/lib/protocol";
 import { useFocusAfter } from "@/lib/focus";
 import { SERVER, type ServerInfo, serverInfo } from "@/lib/server";
+import { PHOTOS_ONLY, SOURCE } from "@/lib/site";
 import { Analysis } from "./Analysis";
 import { Compare, type CompareSource } from "./Compare";
 import { DropZone } from "./DropZone";
@@ -162,7 +163,25 @@ export function Compressor() {
         </div>
       )}
 
-      {noServer && (
+      {noServer && PHOTOS_ONLY && (
+        <div className="rounded-lg border border-warn/40 bg-warn-soft p-4 text-sm">
+          <p className="font-medium">This site only does photos</p>
+          <p className="mt-1 text-muted">
+            Video, HEIC, Live Photos and Motion Photos need tools a browser doesn&apos;t have, so they stay as they are here.
+            To compress them, run densify on your own computer
+            {SOURCE && (
+              <>
+                :{" "}
+                <a href={`${SOURCE}#run-it`} className="text-text underline">
+                  how to get it
+                </a>
+              </>
+            )}
+            .
+          </p>
+        </div>
+      )}
+      {noServer && !PHOTOS_ONLY && (
         <div className="rounded-lg border border-warn/40 bg-warn-soft p-4 text-sm">
           <p className="font-medium">Video and phone media need the densify server</p>
           <p className="mt-1 text-muted">

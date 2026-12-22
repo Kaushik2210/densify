@@ -25,6 +25,9 @@ before you get it, and anything that isn't smaller stays as it was.
 
 ![Comparing a photo of five colourful caps: the original on the left of a slider, the 88% smaller result on the right](docs/compare.jpg)
 
+**Try it:** https://kaushik2210.github.io/densify/ compresses photos in your browser. Video and
+phone media need the full app below.
+
 ## Run it
 
 ```sh
@@ -33,7 +36,8 @@ docker compose up
 
 Then open http://localhost:8080. The image holds the server, the web app and an ffmpeg with
 SVT-AV1 and libvmaf; job data lives in the `densify-data` volume. For a whole library on disk,
-use the CLI instead (see [Build and test](#build-and-test)).
+use the CLI instead: [download it](https://github.com/Kaushik2210/densify/releases/latest) or
+[build it](#build-and-test).
 
 ## Architecture
 
@@ -388,7 +392,9 @@ the Docker image and CI, are not affected.
 - **Images work anywhere.** They run in the visitor's browser, so `web/out` can be served by
   any static host or CDN. Build it with `NEXT_PUBLIC_DENSIFY_SERVER=https://api.example.com`
   to send video there, and set that server's `ALLOWED_ORIGIN` to the site's origin. If the
-  host can set headers, add `frame-ancestors 'none'` (a `<meta>` policy can't).
+  host can set headers, add `frame-ancestors 'none'` (a `<meta>` policy can't). With no server
+  at all, build with `NEXT_PUBLIC_PHOTOS_ONLY=true`, which drops the video settings, and
+  `BASE_PATH=/name` if the site lives under a path. CI publishes the GitHub Pages demo this way.
 - **Video needs a CPU-heavy machine.** SVT-AV1 and the VMAF measurements behind the CRF
   search use every core for a long time; see the benchmark times above, and expect far more
   for long or 4K footage. Use a compute-optimized instance with many cores and fast local

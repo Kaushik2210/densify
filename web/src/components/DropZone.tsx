@@ -1,17 +1,21 @@
 "use client";
 import { useRef, useState } from "react";
 import { fromDataTransfer, fromFiles, type Picked } from "@/lib/collect";
+import { PHOTOS_ONLY } from "@/lib/site";
 import { UploadIcon } from "./Icons";
 
-const MEDIA =
-  "image/*,video/*,.jxl,.heic,.heif,.mov,.mp4,.m4v,.mkv,.webm";
+const MEDIA = PHOTOS_ONLY
+  ? "image/jpeg,image/png,image/tiff,image/bmp,image/webp,.tif,.tiff"
+  : "image/*,video/*,.jxl,.heic,.heif,.mov,.mp4,.m4v,.mkv,.webm";
 
 export function DropZone({
   onFiles,
   compact,
-  title = "Drop photos, videos or whole folders here",
+  title = PHOTOS_ONLY ? "Drop photos or whole folders here" : "Drop photos, videos or whole folders here",
   more = "Drop more files or folders here, or",
-  hint = (
+  hint = PHOTOS_ONLY ? (
+    "JPEG, PNG, TIFF, BMP and WebP, compressed to JPEG XL in this browser. You can also paste images."
+  ) : (
     <>
       Photos (JPEG, PNG, TIFF, BMP, WebP) are compressed in this browser. Videos, HEIC, Live Photos and Motion Photos go
       to your densify server once you press Start. Nothing happens until then. You can also paste images.

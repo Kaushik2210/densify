@@ -4,6 +4,7 @@
 // until the user presses Start.
 import { Upload } from "tus-js-client";
 import type { Settings } from "./protocol";
+import { PHOTOS_ONLY } from "./site";
 
 /**
  * Where the server is: `NEXT_PUBLIC_DENSIFY_SERVER` at build time, or the
@@ -58,6 +59,7 @@ export interface JobView {
 
 /** The server's capabilities, or null when there's no server to talk to. */
 export async function serverInfo(): Promise<ServerInfo | null> {
+  if (PHOTOS_ONLY) return null;
   try {
     const r = await fetch(url("/api/info"), { signal: AbortSignal.timeout(4000), cache: "no-store" });
     if (!r.ok) return null;
