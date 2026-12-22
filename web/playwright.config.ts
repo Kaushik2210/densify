@@ -5,7 +5,8 @@ import { defineConfig, devices } from "@playwright/test";
 // The server comes from `cargo run`, or DENSIFY_SERVER_BIN when set, and
 // needs ffmpeg with SVT-AV1 and libvmaf on PATH for the video test.
 // PLAYWRIGHT_CHANNEL picks an installed browser instead of Playwright's
-// Chromium, e.g. `msedge` or `chrome`.
+// Chromium, e.g. `msedge` or `chrome`. E2E_ALL_BROWSERS adds Firefox and WebKit,
+// Safari's engine, as in CI.
 const port = Number(process.env.E2E_PORT ?? 8090);
 const baseURL = `http://127.0.0.1:${port}`;
 
@@ -28,6 +29,12 @@ export default defineConfig({
       name: "chromium",
       use: { ...devices["Desktop Chrome"], channel: process.env.PLAYWRIGHT_CHANNEL || undefined },
     },
+    ...(process.env.E2E_ALL_BROWSERS
+      ? [
+          { name: "firefox", use: { ...devices["Desktop Firefox"] } },
+          { name: "webkit", use: { ...devices["Desktop Safari"] } },
+        ]
+      : []),
   ],
   webServer: {
     command: "node e2e/serve.mjs",

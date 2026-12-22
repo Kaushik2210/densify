@@ -173,11 +173,12 @@ jobs:
       - working-directory: web
         run: |
           npm ci --no-audit --no-fund
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium firefox webkit
       - working-directory: web
         run: npm run e2e
         env:
           DENSIFY_SERVER_BIN: ${{ github.workspace }}/target/debug/densify-server
+          E2E_ALL_BROWSERS: "true"
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
