@@ -88,7 +88,7 @@ function videos() {
   const clips = {
     // Fine detail in constant motion: hard for any encoder.
     "fractal-zoom.mp4": ["mandelbrot=size=1280x720:rate=30"],
-    // Smooth gradients under film-like grain, the case grain synthesis is for.
+    // Smooth gradients under film-like grain, which costs an encoder a lot of bits.
     "grain.mp4": ["gradients=size=1280x720:rate=30:speed=0.02", "noise=alls=10:allf=t"],
     // A test card with moving parts and flat areas.
     "test-card.mp4": ["testsrc2=size=1280x720:rate=30"],

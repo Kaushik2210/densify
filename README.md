@@ -4,9 +4,16 @@ Shrink photos and videos — including multi-hour videos and phone camera media 
 smallest size that keeps their content, and prove it: every output is decoded and checked
 before you get it, and anything that isn't smaller stays as it was.
 
+[![CI](https://github.com/Kaushik2210/densify/actions/workflows/ci.yml/badge.svg)](https://github.com/Kaushik2210/densify/actions/workflows/ci.yml)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results-dark.png">
+  <img src="docs/results-light.png" alt="Results for five photos: 2.2 MB became 310 kB, each with its size before and after, its quality check, and the note that it was never uploaded">
+</picture>
+
 - **Photos** (JPEG, PNG, TIFF, BMP, WebP) become JPEG XL **in your browser**, in Web Workers
   running the Rust code compiled to wasm. They are never uploaded.
-- **Videos** become AV1 (SVT-AV1, 10-bit, film grain synthesis) at a measured VMAF target,
+- **Videos** become AV1 (SVT-AV1, 10-bit) at a measured VMAF target,
   encoded scene by scene in parallel and resumable after a restart. Exact mode only remuxes.
 - **Phone media**: HEIC, iPhone Live Photos (the link between still and video is kept and
   checked), Android Motion Photos (rebuilt as one valid file, or split), Dolby Vision (left
@@ -15,6 +22,8 @@ before you get it, and anything that isn't smaller stays as it was.
   and **visual** (visually lossless, with the SSIMULACRA2 or VMAF score recorded).
 - A web app, an HTTP server for the heavy work, and a CLI for whole libraries, all on the
   same Rust core.
+
+![Comparing a photo of five colourful caps: the original on the left of a slider, the 88% smaller result on the right](docs/compare.jpg)
 
 ## Run it
 
@@ -111,7 +120,8 @@ smallest candidate that passes its check, so a visual row can show bit-exact res
 lossless recompression beat every lossy encode.
 
 <!-- bench:start -->
-Measured 2026-12-16 with densify 0.1.0 and ffmpeg version 9.0.1-full_build-www.gyan.dev on 13th Gen Intel(R) Core(TM) i7-1360P (16 threads), Windows_NT x64; default settings (visual: distance 1.0, VMAF 95, which a chunk may miss by up to 0.5). A file whose output is not smaller is left unchanged and counted at its original size. Corpus: the Kodak suite (24 photos, as PNG and as JPEG) and three synthetic 10-second 720p clips, made by `node bench/corpus.mjs`. The clips are generated, so their savings say little about real footage.
+Measured 2026-12-16 with densify 0.1.0 and ffmpeg version 9.0.1-full_build-www.gyan.dev
+ on 13th Gen Intel(R) Core(TM) i7-1360P (16 threads), Windows_NT x64; default settings (visual: distance 1.0, VMAF 95, which a chunk may miss by up to 0.5). A file whose output is not smaller is left unchanged and counted at its original size. Corpus: the Kodak suite (24 photos, as PNG and as JPEG) and three synthetic 10-second 720p clips, made by `node bench/corpus.mjs`. The clips are generated, so their savings say little about real footage.
 
 **Photos**
 
