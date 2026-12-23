@@ -31,7 +31,17 @@ export default defineConfig({
     },
     ...(process.env.E2E_ALL_BROWSERS
       ? [
-          { name: "firefox", use: { ...devices["Desktop Firefox"] } },
+          {
+            name: "firefox",
+            use: {
+              ...devices["Desktop Firefox"],
+              // Firefox saves a .jxl and also shows it in a new tab, and Playwright
+              // doesn't report that as a download. The default list, minus jxl.
+              launchOptions: {
+                firefoxUserPrefs: { "browser.download.viewableInternally.enabledTypes": "xml,svg,webp,avif" },
+              },
+            },
+          },
           { name: "webkit", use: { ...devices["Desktop Safari"] } },
         ]
       : []),
