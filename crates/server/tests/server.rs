@@ -118,8 +118,11 @@ async fn send(
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    // One write: the server may refuse a request without reading its body, and on
+    // Windows a body that arrives after that can abort the connection.
+    let mut req = req.into_bytes();
+    req.extend_from_slice(body);
+    s.write_all(&req).await.unwrap();
     s
 }
 
