@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { SiteHeader } from "@/components/SiteHeader";
 import { contentSecurityPolicy } from "@/lib/csp";
-import { PHOTOS_ONLY, SOURCE } from "@/lib/site";
+import { PHOTOS_ONLY, SITE_URL, SOURCE } from "@/lib/site";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -10,6 +10,28 @@ export const metadata: Metadata = {
     ? "Open-source photo compressor. Photos become JPEG XL in your browser and are never uploaded. Every result is verified."
     : "Open-source media compressor. Photos are compressed to JPEG XL in your browser; video and phone media on a server you run. Every result is verified.",
 };
+
+const PREVIEW = {
+  title: "densify: smaller photos, same content",
+  description: "Shrink photos in your browser. Nothing is uploaded, and every result is checked. Free and open source.",
+};
+if (SITE_URL) {
+  metadata.openGraph = {
+    ...PREVIEW,
+    type: "website",
+    siteName: "densify",
+    url: `${SITE_URL}/`,
+    images: [
+      {
+        url: `${SITE_URL}/link-preview.jpg`,
+        width: 1200,
+        height: 627,
+        alt: "A photo of colourful caps, original and compressed side by side: 503 kB became 62.6 kB",
+      },
+    ],
+  };
+  metadata.twitter = { ...PREVIEW, card: "summary_large_image", images: [`${SITE_URL}/link-preview.jpg`] };
+}
 
 export const viewport: Viewport = {
   width: "device-width",

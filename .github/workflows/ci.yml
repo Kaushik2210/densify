@@ -250,6 +250,7 @@ jobs:
         env:
           BASE_PATH: /${{ github.event.repository.name }}
           NEXT_PUBLIC_PHOTOS_ONLY: "true"
+          NEXT_PUBLIC_SITE_URL: https://kaushik2210.github.io/densify
           NEXT_PUBLIC_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
       - uses: actions/upload-pages-artifact@v5
         with:
