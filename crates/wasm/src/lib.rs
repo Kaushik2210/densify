@@ -8,6 +8,26 @@ use densify_core::{Category, MediaKind, Verification};
 use densify_image::{ImageError, Method, Options};
 use wasm_bindgen::prelude::*;
 
+/// Get this much memory now, for the work that follows. The allocator otherwise
+/// grows it 64 KB at a time, which Chrome on Windows is slow at: that took most
+/// of the time on a large photo. Without that much to be had, nothing changes.
+#[wasm_bindgen]
+pub fn reserve(bytes: f64) {
+    // One allocation can't pass 2 GB. Freed together, the blocks become one.
+    const BLOCK: usize = 1 << 30;
+    let mut left = bytes as usize;
+    let mut blocks = Vec::with_capacity(4);
+    while left > 0 {
+        let mut block = Vec::<u8>::new();
+        if block.try_reserve_exact(left.min(BLOCK)).is_err() {
+            break;
+        }
+        blocks.push(block);
+        left = left.saturating_sub(BLOCK);
+    }
+    std::hint::black_box(&mut blocks);
+}
+
 /// Result of compressing one image.
 #[wasm_bindgen]
 pub struct Outcome {

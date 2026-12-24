@@ -20,7 +20,8 @@ const BAND: usize = 32;
 
 /// `a * b + c`. Without an FMA instruction (WebAssembly, baseline x86-64)
 /// `mul_add` is a slow library call; going through `f64` is quick and differs
-/// at most in the last bit.
+/// at most in the last bit. The recursive blurs need that: rounding twice adds
+/// up along a large photo, and moved one's score by 0.4.
 #[inline(always)]
 fn fma(a: f32, b: f32, c: f32) -> f32 {
     if cfg!(any(target_feature = "fma", target_arch = "aarch64")) {

@@ -40,6 +40,9 @@ export type Task =
   | { task: "estimate"; id: number; gen: number; bytes: ArrayBuffer; settings: Settings }
   | { task: "preview"; id: number; bytes: ArrayBuffer };
 
+/** A task as the worker gets it, with the memory it may need in bytes. */
+export type WorkerTask = Task & { memory: number };
+
 export type Verification = "bit-exact" | "pixel-exact" | "ssimulacra2" | "restored" | "other";
 
 export type Basis = "measured" | "sampled" | "typical" | "kept";

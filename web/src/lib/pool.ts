@@ -2,7 +2,7 @@
 // so dropping thousands of photos doesn't load them all into memory. Big photos
 // need gigabytes while they're encoded, so fewer of them run at once: past the
 // memory a computer has free, it swaps to disk and everything crawls.
-import type { JobResult, Task, WorkerMessage } from "./protocol";
+import type { JobResult, Mode, Task, WorkerMessage, WorkerTask } from "./protocol";
 
 export type CodecState = "idle" | "loading" | "ready" | "failed";
 
@@ -10,13 +10,18 @@ export type CodecState = "idle" | "loading" | "ready" | "failed";
 export interface Pending {
   id: number;
   file: Blob;
-  /** Pixels in the image, which decide the memory it needs. */
-  pixels: number;
+  /** Bytes of memory it may need; see `memoryNeeded`. */
+  memory: number;
   make: (bytes: ArrayBuffer) => Task;
 }
 
-/** Peak codec memory: measured on 6 to 24-megapixel photos, rounded up. */
-const BYTES_PER_PIXEL = 128;
+/** Peak codec memory per pixel, measured on 24-megapixel photos and rounded up. */
+const BYTES_PER_PIXEL = { visual: 124, exact: 78 };
+
+/** An estimate rarely needs a tenth of it, but may have to try exact mode. */
+export function memoryNeeded(task: "compress" | "estimate", mode: Mode, pixels: number): number {
+  return pixels * (task === "compress" ? BYTES_PER_PIXEL[mode] : 60);
+}
 
 /** Memory the pool may plan to use, in bytes. */
 function memoryBudget(): number {
@@ -127,16 +132,18 @@ export class Pool {
       if (!slot.ready || slot.busy !== null) continue;
       const next = this.queue[0];
       if (!next) return;
-      const memory = next.pixels * BYTES_PER_PIXEL;
       const used = this.slots.reduce((sum, s) => sum + (s.busy === null ? 0 : s.memory), 0);
       // One always runs, however big. The rest wait for room, in order.
-      if (used > 0 && used + memory > this.budget) return;
+      if (used > 0 && used + next.memory > this.budget) return;
       this.queue.shift();
       slot.busy = next.id;
-      slot.memory = memory;
+      slot.memory = next.memory;
       this.onStart(next.id);
       next.file.arrayBuffer().then(
-        (bytes) => slot.worker.postMessage(next.make(bytes), [bytes]),
+        (bytes) => {
+          const task: WorkerTask = { ...next.make(bytes), memory: next.memory };
+          slot.worker.postMessage(task, [bytes]);
+        },
         (e: unknown) => {
           slot.busy = null;
           this.onResult({ id: next.id, status: "failed", reason: `Could not read the file: ${String(e)}`, ms: 0 });

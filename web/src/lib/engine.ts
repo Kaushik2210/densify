@@ -7,7 +7,7 @@ import { type Codec, loadCodec } from "./codec";
 import { baseName, outputName } from "./format";
 import { findLivePhotos } from "./live";
 import { asCategory, countPixels, findMoov, readHead } from "./media";
-import { type CodecState, Pool } from "./pool";
+import { type CodecState, Pool, memoryNeeded } from "./pool";
 import { DEFAULT_SETTINGS, type Basis, type JobResult, type Settings } from "./protocol";
 import { type ServerInfo, createJob, deleteJob, downloadResult, downloadZip, upload, watch } from "./server";
 import { save, saveZip, zipName } from "./zip";
@@ -288,7 +288,7 @@ export class Batch {
     if (!it) return;
     const gen = this.gen;
     const settings = this.settings;
-    this.getPool().add({ id, file: it.file, pixels: this.pixelsOf(it), make: (bytes) => ({ task: "estimate", id, gen, bytes, settings }) });
+    this.getPool().add({ id, file: it.file, memory: memoryNeeded("estimate", settings.mode, this.pixelsOf(it)), make: (bytes) => ({ task: "estimate", id, gen, bytes, settings }) });
   }
 
   private companionEstimate(it: Item): Estimate {
@@ -331,7 +331,7 @@ export class Batch {
         this.set(id, { status: "skipped", where: "none", reason: it.why, settings });
       } else if (it.where === "device") {
         this.set(id, { status: "queued", where: "device", settings });
-        this.getPool().add({ id, file: it.file, pixels: this.pixelsOf(it), make: (bytes) => ({ task: "compress", id, bytes, settings }) });
+        this.getPool().add({ id, file: it.file, memory: memoryNeeded("compress", settings.mode, this.pixelsOf(it)), make: (bytes) => ({ task: "compress", id, bytes, settings }) });
       } else {
         this.set(id, { status: "queued", where: "server", stage: "waiting to upload", settings });
         this.uploads.push(id);
@@ -535,7 +535,7 @@ export class Batch {
     return new Promise((resolve, reject) => {
       const id = this.nextPreview--;
       this.previews.set(id, { resolve, reject });
-      this.getPool().add({ id, file: blob, pixels: 0, make: (bytes) => ({ task: "preview", id, bytes }) }, true);
+      this.getPool().add({ id, file: blob, memory: 0, make: (bytes) => ({ task: "preview", id, bytes }) }, true);
     });
   }
 

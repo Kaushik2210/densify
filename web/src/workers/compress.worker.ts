@@ -2,8 +2,8 @@
 // Runs densify's Rust core (compiled to wasm) off the main thread: compressing
 // photos, estimating sizes for the analyze step, and decoding JPEG XL for the
 // comparison slider. One task at a time; the pool runs several workers.
-import init, { classify, compress, decodePreview, estimate, isWorthKeeping, restoreJpeg } from "../wasm/densify_wasm.js";
-import type { Basis, JobResult, Task, Verification, WorkerMessage } from "../lib/protocol";
+import init, { classify, compress, decodePreview, estimate, isWorthKeeping, reserve, restoreJpeg } from "../wasm/densify_wasm.js";
+import type { Basis, JobResult, Task, Verification, WorkerMessage, WorkerTask } from "../lib/protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => scope.postMessage(m, transfer);
@@ -148,12 +148,13 @@ function transferables(r: JobResult): Transferable[] {
   return [];
 }
 
-scope.onmessage = async (event: MessageEvent<Task>) => {
+scope.onmessage = async (event: MessageEvent<WorkerTask>) => {
   await ready;
   const task = event.data;
   const start = performance.now();
   let result: JobResult;
   try {
+    if (task.task === "compress") reserve(task.memory);
     result = run(task, start);
   } catch (e) {
     // A Rust panic aborts the wasm instance; the pool replaces this worker.

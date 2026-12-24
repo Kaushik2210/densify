@@ -24,6 +24,10 @@ zenjxl-decoder = { version = "0.3.10", default-features = false, features = ["jp
 jxl-oxide = { version = "0.12.6", default-features = false, features = ["rayon"] }
 ssimulacra2 = { version = "0.5.1", default-features = false, features = ["rayon"] }
 
+# The browser build has SIMD on (see .cargo/config.toml).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+zenjxl-decoder = { version = "0.3.10", default-features = false, features = ["jpeg", "wasm128"] }
+
 [lints]
 workspace = true
 

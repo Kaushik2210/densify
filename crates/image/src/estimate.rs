@@ -58,24 +58,39 @@ pub fn estimate(input: &[u8], options: &Options) -> Result<Estimate> {
     ) {
         return kept(format!("{kind:?} isn't a still image densify compresses"));
     }
+    let lossy = match options.mode {
+        Mode::Exact => None,
+        Mode::Visual => {
+            let px = apply_orientation(decode(input, true)?);
+            Some(lossy_space(&px).and_then(|space| {
+                sampled(&px, |patch| {
+                    encode_lossy(patch, options.distance, options.effort, space)
+                })
+            }))
+        }
+    };
+    // As in the real run, JPEG recompression can't catch up with this.
+    if let Some(Ok(bytes)) = lossy
+        && kind == MediaKind::Jpeg
+        && bytes < size / 2
+    {
+        return Ok(Estimate {
+            bytes,
+            basis: Basis::Sampled,
+        });
+    }
     let exact = match exact_estimate(input, kind, options.effort) {
         Ok(e) => Some(e),
         Err(ImageError::Unsupported(why)) if options.mode == Mode::Exact => return kept(why),
         Err(ImageError::Unsupported(_)) => None,
         Err(e) => return Err(e),
     };
-    if options.mode == Mode::Exact {
+    let Some(lossy) = lossy else {
         return Ok(exact.unwrap_or(Estimate {
             bytes: size,
             basis: Basis::Kept("no exact path applies".into()),
         }));
-    }
-    let px = apply_orientation(decode(input, true)?);
-    let lossy = lossy_space(&px).and_then(|space| {
-        sampled(&px, |patch| {
-            encode_lossy(patch, options.distance, options.effort, space)
-        })
-    });
+    };
     match (exact, lossy) {
         (Some(e), Ok(l)) if e.bytes <= l => Ok(e),
         (_, Ok(l)) => Ok(Estimate {
