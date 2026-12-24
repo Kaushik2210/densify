@@ -48,6 +48,26 @@ export async function readHead(file: Blob, n = HEAD): Promise<Uint8Array> {
   return new Uint8Array(await file.slice(0, n).arrayBuffer());
 }
 
+/**
+ * How many pixels a JPEG or PNG has, from its headers. For other formats, or a
+ * header that can't be followed, a guess from the file's size.
+ */
+export async function countPixels(file: Blob): Promise<number> {
+  const b = await readHead(file, 256 * 1024);
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  if (b.length >= 24 && v.getUint32(0) === 0x89504e47) return v.getUint32(16) * v.getUint32(20);
+  if (b.length >= 4 && v.getUint16(0) === 0xffd8) {
+    // Segment by segment, so an EXIF thumbnail's own header isn't taken for it.
+    for (let at = 2; at + 9 <= b.length && b[at] === 0xff; ) {
+      const marker = b[at + 1];
+      const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isFrame) return v.getUint16(at + 5) * v.getUint16(at + 7);
+      at += marker === 0xff ? 1 : 2 + v.getUint16(at + 2);
+    }
+  }
+  return file.size * 2;
+}
+
 /** Larger `moov` boxes aren't read (a 10-hour phone video has about 20 MB). */
 const MAX_MOOV = 96 * 1024 * 1024;
 

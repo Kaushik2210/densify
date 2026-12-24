@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { formatBytes, formatSaved, formatSeconds, outputName } from "../src/lib/format.ts";
+import { countPixels } from "../src/lib/media.ts";
 
 test("bytes use decimal units like the CLI", () => {
   assert.equal(formatBytes(0), "0 B");
@@ -39,4 +40,22 @@ test("ranges, clocks and names read naturally", async () => {
   assert.equal(formatClock(75), "1:15");
   assert.equal(formatClock(3725), "1:02:05");
   assert.equal(baseName("DCIM/100APPLE/IMG_0001.HEIC"), "IMG_0001.HEIC");
+});
+
+test("pixels are read from JPEG and PNG headers, not from a thumbnail's", async () => {
+  const frame = (w, h) => [0xff, 0xc2, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3];
+  const thumbnail = [0xff, 0xd8, ...frame(160, 120)];
+  const exif = [0xff, 0xe1, 0, 2 + thumbnail.length, ...thumbnail];
+  const jpeg = new Uint8Array([0xff, 0xd8, ...exif, ...frame(6000, 4000), 0, 0, 0]);
+  assert.equal(await countPixels(new Blob([jpeg])), 24_000_000);
+
+  const png = new Uint8Array(33);
+  png.set([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  new DataView(png.buffer).setUint32(16, 4000);
+  new DataView(png.buffer).setUint32(20, 3000);
+  assert.equal(await countPixels(new Blob([png])), 12_000_000);
+
+  // Anything else is judged by its size.
+  assert.equal(await countPixels(new Blob([new Uint8Array(500)])), 1000);
+  assert.equal(await countPixels(new Blob([])), 0);
 });

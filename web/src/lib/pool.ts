@@ -1,5 +1,7 @@
 // A small pool of codec workers. Files are read only when a worker is free,
-// so dropping thousands of photos doesn't load them all into memory.
+// so dropping thousands of photos doesn't load them all into memory. Big photos
+// need gigabytes while they're encoded, so fewer of them run at once: past the
+// memory a computer has free, it swaps to disk and everything crawls.
 import type { JobResult, Task, WorkerMessage } from "./protocol";
 
 export type CodecState = "idle" | "loading" | "ready" | "failed";
@@ -8,18 +10,33 @@ export type CodecState = "idle" | "loading" | "ready" | "failed";
 export interface Pending {
   id: number;
   file: Blob;
+  /** Pixels in the image, which decide the memory it needs. */
+  pixels: number;
   make: (bytes: ArrayBuffer) => Task;
+}
+
+/** Peak codec memory: measured on 6 to 24-megapixel photos, rounded up. */
+const BYTES_PER_PIXEL = 128;
+
+/** Memory the pool may plan to use, in bytes. */
+function memoryBudget(): number {
+  // Chromium says roughly how much RAM there is; elsewhere, assume 8 GB.
+  const gb = typeof navigator !== "undefined" ? ((navigator as { deviceMemory?: number }).deviceMemory ?? 8) : 8;
+  return Math.min(gb, 16) * 0.3 * 2 ** 30;
 }
 
 interface Slot {
   worker: Worker;
   busy: number | null;
+  /** Bytes set aside for the work it's doing. */
+  memory: number;
   ready: boolean;
 }
 
 export class Pool {
   private slots: Slot[] = [];
   private queue: Pending[] = [];
+  private readonly budget = memoryBudget();
 
   constructor(
     private readonly size: number,
@@ -59,7 +76,7 @@ export class Pool {
 
   private spawn(): Slot {
     const worker = new Worker(new URL("../workers/compress.worker.ts", import.meta.url), { type: "module" });
-    const slot: Slot = { worker, busy: null, ready: false };
+    const slot: Slot = { worker, busy: null, memory: 0, ready: false };
     worker.onmessage = (e: MessageEvent<WorkerMessage>) => this.message(slot, e.data);
     worker.onerror = (e) => {
       e.preventDefault();
@@ -79,7 +96,8 @@ export class Pool {
     } else {
       slot.busy = null;
       this.onResult(m.result);
-      if (m.result.status === "failed" && m.result.crashed) this.replace(slot);
+      // Wasm memory never shrinks, so a worker that needed a lot of it goes.
+      if (m.spent || (m.result.status === "failed" && m.result.crashed)) this.replace(slot);
       this.pump();
     }
   }
@@ -107,9 +125,15 @@ export class Pool {
   private pump() {
     for (const slot of this.slots) {
       if (!slot.ready || slot.busy !== null) continue;
-      const next = this.queue.shift();
+      const next = this.queue[0];
       if (!next) return;
+      const memory = next.pixels * BYTES_PER_PIXEL;
+      const used = this.slots.reduce((sum, s) => sum + (s.busy === null ? 0 : s.memory), 0);
+      // One always runs, however big. The rest wait for room, in order.
+      if (used > 0 && used + memory > this.budget) return;
+      this.queue.shift();
       slot.busy = next.id;
+      slot.memory = memory;
       this.onStart(next.id);
       next.file.arrayBuffer().then(
         (bytes) => slot.worker.postMessage(next.make(bytes), [bytes]),

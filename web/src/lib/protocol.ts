@@ -92,4 +92,4 @@ export type JobResult =
   | EstimateResult
   | PreviewResult;
 
-export type WorkerMessage = { type: "ready" } | { type: "init-failed"; reason: string } | { type: "result"; result: JobResult };
+export type WorkerMessage = { type: "ready" } | { type: "init-failed"; reason: string } | { type: "result"; result: JobResult; /** It holds too much memory to keep. */ spent: boolean };

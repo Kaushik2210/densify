@@ -8,8 +8,19 @@ import type { Basis, JobResult, Task, Verification, WorkerMessage } from "../lib
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => scope.postMessage(m, transfer);
 
+/** Past this much wasm memory the worker is replaced, which frees it. */
+const SPENT = 256 * 2 ** 20;
+
+let memory: WebAssembly.Memory | undefined;
+
+/** Whether a crash is down to memory: wasm can address 4 GB, and got most of the way. */
+const outOfMemory = () => (memory?.buffer.byteLength ?? 0) > 2.5 * 2 ** 30;
+
 const ready = init({ module_or_path: new URL("../wasm/densify_wasm_bg.wasm", import.meta.url) }).then(
-  () => post({ type: "ready" }),
+  (wasm) => {
+    memory = wasm.memory;
+    post({ type: "ready" });
+  },
   (e: unknown) => post({ type: "init-failed", reason: String(e) }),
 );
 
@@ -149,10 +160,13 @@ scope.onmessage = async (event: MessageEvent<Task>) => {
     result = {
       id: task.id,
       status: "failed",
-      reason: `The codec stopped on this file (${String(e instanceof Error ? e.message : e)}). The original is untouched.`,
+      reason: outOfMemory()
+        ? "This photo needs more memory than a browser page can use. Exact mode needs less, and the densify command-line tool has no such limit. The original is untouched."
+        : `The codec stopped on this file (${String(e instanceof Error ? e.message : e)}). The original is untouched.`,
       ms: performance.now() - start,
       crashed: true,
     };
   }
-  post({ type: "result", result }, transferables(result));
+  const spent = (memory?.buffer.byteLength ?? 0) > SPENT;
+  post({ type: "result", result, spent }, transferables(result));
 };
