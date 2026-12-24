@@ -43,8 +43,13 @@ mod zen {
         ImageError::DecodeOutput("file is truncated".into())
     }
 
-    /// Decode the first frame into raw native-endian samples of `format`.
-    fn decode_raw(jxl: &[u8], format: JxlDataFormat) -> Result<Decoded<u8>> {
+    /// Decode the first frame as native-endian samples of `format`; `append`
+    /// turns each row's bytes into samples.
+    fn decode_rows<T>(
+        jxl: &[u8],
+        format: JxlDataFormat,
+        append: impl Fn(&[u8], &mut Vec<T>),
+    ) -> Result<Decoded<T>> {
         let mut input: &[u8] = jxl;
         let decoder = JxlDecoder::<states::Initialized>::new(JxlDecoderOptions::default());
         let mut decoder = match decoder.process(&mut input).map_err(err)? {
@@ -100,9 +105,10 @@ mod zen {
             ProcessingResult::NeedsMoreInput { .. } => return Err(truncated()),
         }
         drop(bufs);
-        let mut samples = Vec::with_capacity(row_bytes * height);
+        drop(extras);
+        let mut samples = Vec::with_capacity(width * channels * height);
         for y in 0..height {
-            samples.extend_from_slice(output.row(y));
+            append(output.row(y), &mut samples);
         }
         Ok(Decoded {
             width: width as u32,
@@ -113,49 +119,37 @@ mod zen {
     }
 
     pub fn u8(jxl: &[u8]) -> Result<Decoded<u8>> {
-        decode_raw(jxl, JxlDataFormat::U8 { bit_depth: 8 })
+        decode_rows(jxl, JxlDataFormat::U8 { bit_depth: 8 }, |row, out| {
+            out.extend_from_slice(row);
+        })
     }
 
     pub fn u16(jxl: &[u8]) -> Result<Decoded<u16>> {
-        let d = decode_raw(
-            jxl,
-            JxlDataFormat::U16 {
-                endianness: Endianness::native(),
-                bit_depth: 16,
-            },
-        )?;
-        Ok(Decoded {
-            width: d.width,
-            height: d.height,
-            channels: d.channels,
-            samples: d
-                .samples
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_ne_bytes(c))
-                .collect(),
+        let format = JxlDataFormat::U16 {
+            endianness: Endianness::native(),
+            bit_depth: 16,
+        };
+        decode_rows(jxl, format, |row, out| {
+            out.extend(
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_ne_bytes(c)),
+            );
         })
     }
 
     pub fn f32(jxl: &[u8]) -> Result<Decoded<f32>> {
-        let d = decode_raw(
-            jxl,
-            JxlDataFormat::F32 {
-                endianness: Endianness::native(),
-            },
-        )?;
-        Ok(Decoded {
-            width: d.width,
-            height: d.height,
-            channels: d.channels,
-            samples: d
-                .samples
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_ne_bytes(c))
-                .collect(),
+        let format = JxlDataFormat::F32 {
+            endianness: Endianness::native(),
+        };
+        decode_rows(jxl, format, |row, out| {
+            out.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_ne_bytes(c)),
+            );
         })
     }
 

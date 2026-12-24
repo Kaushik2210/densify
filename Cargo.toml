@@ -59,3 +59,6 @@ opt-level = 2
 # wasm32-unknown-unknown. See vendor/README.md; delete once fixed upstream.
 [patch.crates-io]
 zenjxl-decoder = { path = "vendor/zenjxl-decoder" }
+# ssimulacra2 0.5.1 plus a version that streams rows, so large photos fit in a
+# browser's memory. See vendor/README.md.
+ssimulacra2 = { path = "vendor/ssimulacra2" }

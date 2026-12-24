@@ -7,13 +7,15 @@ use crate::decode::{Pixels, apply_orientation, decode};
 use crate::exact::{compress_exact, metadata};
 use crate::icc::Space;
 use crate::jxl::{decode_f32, decode_f32_in};
-use crate::score::{MIN_DIM, ssimulacra2};
+use crate::score::{MIN_DIM, score_samples};
 use crate::{Compressed, ImageError, Method, Result};
 
 /// Compress lossily and measure the result. Lossless candidates (JPEG
 /// recompression, lossless JXL for PNG/TIFF/BMP/WebP) are tried too, and the
 /// smallest verified output wins: graphics and already-lossy JPEGs often do better
-/// that way, and they come with a stronger guarantee.
+/// that way, and they come with a stronger guarantee. JPEG recompression is
+/// skipped once the lossy output is under half the JPEG: it saves about a fifth,
+/// so it can't catch up, and on a large photo it takes a third of the time.
 pub fn compress_visual(
     input: &[u8],
     distance: f32,
@@ -40,7 +42,6 @@ pub fn compress_visual(
     }
 
     let mut px = apply_orientation(decode(input, true)?);
-    let lossless_candidate = compress_exact(input, effort, strip_gps).ok();
     let mut notes = Vec::new();
     if strip_gps && crate::meta::strip_pixels_gps(&mut px)? {
         notes.push("location removed".into());
@@ -48,7 +49,7 @@ pub fn compress_visual(
     let lossy = match lossy_candidate(&px, distance, effort, notes) {
         Ok(c) => c,
         Err(ImageError::Unsupported(why)) => {
-            return lossless_candidate.ok_or_else(|| {
+            return compress_exact(input, effort, strip_gps).map_err(|_| {
                 ImageError::Unsupported(format!(
                     "{why}, and no lossless path applies; left untouched"
                 ))
@@ -56,7 +57,11 @@ pub fn compress_visual(
         }
         Err(e) => return Err(e),
     };
-    Ok(match lossless_candidate {
+    drop(px);
+    if kind == MediaKind::Jpeg && lossy.data.len() < input.len() / 2 {
+        return Ok(lossy);
+    }
+    Ok(match compress_exact(input, effort, strip_gps).ok() {
         Some(exact) if exact.data.len() <= lossy.data.len() => exact,
         _ => lossy,
     })
@@ -184,17 +189,18 @@ pub(crate) fn score_output(px: &Pixels, jxl: &[u8], space: Space) -> Result<f64>
             d.width, d.height, px.width, px.height
         )));
     }
-    let scale = if px.sixteen_bit { 65535.0 } else { 255.0 };
-    let src: Vec<f32> = px
-        .samples_u16()
-        .into_iter()
-        .map(|v| f32::from(v) / scale)
-        .collect();
-    ssimulacra2(
+    let source = |i: usize| {
+        if px.sixteen_bit {
+            f32::from(u16::from_ne_bytes([px.data[i * 2], px.data[i * 2 + 1]])) / 65535.0
+        } else {
+            f32::from(px.data[i]) / 255.0
+        }
+    };
+    score_samples(
         px.width,
         px.height,
-        (&src, u32::from(px.channels)),
-        (&d.samples, d.channels),
+        (source, u32::from(px.channels)),
+        (|i| d.samples[i], d.channels),
     )
 }
 

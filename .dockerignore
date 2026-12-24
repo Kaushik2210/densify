@@ -1,6 +1,7 @@
 # Only what the image builds from: Cargo.toml, Cargo.lock, rustfmt.toml,
-# crates/, vendor/ and web/.
+# .cargo/, crates/, vendor/ and web/.
 *
+!.cargo/
 !Cargo.toml
 !Cargo.lock
 !rustfmt.toml
