@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "densify-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "densify-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "serde",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "densify-image"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "densify-core",
  "image",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "densify-phone"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "densify-core",
  "densify-image",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "densify-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "densify-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "densify-core",
  "ffmpeg-sidecar",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "densify-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "densify-core",
  "densify-image",
