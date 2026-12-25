@@ -99,10 +99,15 @@ fn lossless(input: &[u8], effort: u8, strip_gps: bool) -> Result<Compressed> {
 }
 
 pub(crate) fn metadata(px: &Pixels) -> ImageMetadata<'_> {
-    let mut meta = ImageMetadata::new();
-    if let Some(icc) = &px.icc {
-        meta = meta.with_icc_profile(icc);
+    let meta = metadata_without_icc(px);
+    match &px.icc {
+        Some(icc) => meta.with_icc_profile(icc),
+        None => meta,
     }
+}
+
+pub(crate) fn metadata_without_icc(px: &Pixels) -> ImageMetadata<'_> {
+    let mut meta = ImageMetadata::new();
     if let Some(exif) = &px.exif {
         meta = meta.with_exif(exif);
     }

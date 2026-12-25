@@ -262,6 +262,17 @@ pub mod build {
         )
     }
 
+    pub fn srgb() -> Vec<u8> {
+        rgb_profile(
+            "sRGB",
+            [
+                [0.4361, 0.2225, 0.0139],
+                [0.3851, 0.7169, 0.0971],
+                [0.1431, 0.0606, 0.7141],
+            ],
+        )
+    }
+
     /// Named "P3" but with sRGB colorants: must not be taken for Display P3.
     pub fn impostor_p3() -> Vec<u8> {
         rgb_profile(

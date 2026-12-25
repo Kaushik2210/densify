@@ -4,7 +4,7 @@ use densify_core::{MediaKind, Verification};
 use jxl_encoder::{ColorEncoding, LossyConfig, Primaries, TransferFunction};
 
 use crate::decode::{Pixels, apply_orientation, decode};
-use crate::exact::{compress_exact, metadata};
+use crate::exact::{compress_exact, metadata, metadata_without_icc};
 use crate::icc::Space;
 use crate::jxl::{decode_f32, decode_f32_in};
 use crate::score::{MIN_DIM, score_samples};
@@ -115,7 +115,12 @@ pub(crate) fn encode_lossy(
     effort: u8,
     space: Space,
 ) -> Result<Vec<u8>> {
-    let meta = metadata(px);
+    // JPEG XL's own header says sRGB. With a profile instead, decoders without
+    // colour management return lossy (XYB) samples in some other space.
+    let meta = match space {
+        Space::Srgb => metadata_without_icc(px),
+        Space::DisplayP3 => metadata(px),
+    };
     let config = LossyConfig::new(distance).with_effort(effort);
     let encoded = if space == Space::DisplayP3 && px.channels >= 3 {
         // The encoder converts other primaries to XYB only from linear float
@@ -250,6 +255,23 @@ mod tests {
         let px = decode(&png, true).unwrap();
         let as_srgb = score_output(&px, &c.data, Space::Srgb).unwrap();
         assert!(as_srgb < score - 10.0, "P3 {score} vs sRGB {as_srgb}");
+    }
+
+    #[test]
+    fn srgb_photos_with_a_profile_match_untagged_ones() {
+        let png = png_with_icc(&crate::icc::build::srgb());
+        let c = compress_visual(&png, 1.0, 7, false).unwrap();
+        assert!(matches!(c.method, Method::Lossy { .. }), "{:?}", c.method);
+        let Verification::Ssimulacra2 { score } = c.verification else {
+            panic!("{:?}", c.verification)
+        };
+        assert!(score > 80.0, "{score}");
+
+        // Any decoder gets sRGB samples, without having to apply a profile.
+        let mut px = decode(&png, true).unwrap();
+        px.icc = None;
+        let untagged = encode_lossy(&px, 1.0, 7, Space::Srgb).unwrap();
+        assert!(c.data == untagged, "the profile changed the output");
     }
 
     #[test]
