@@ -47,8 +47,9 @@ export type Quality =
 export interface Output {
   name: string;
   size: number;
-  /** Made here. */
+  /** Made here, and its CRC-32. */
   blob?: Blob;
+  crc?: number;
   /** On the server, relative to it. */
   href?: string;
 }

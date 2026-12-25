@@ -2,7 +2,8 @@
 // so dropping thousands of photos doesn't load them all into memory. Big photos
 // need gigabytes while they're encoded, so fewer of them run at once: past the
 // memory a computer has free, it swaps to disk and everything crawls.
-import type { JobResult, Mode, Task, WorkerMessage, WorkerTask } from "./protocol";
+import { loadModule } from "./codec";
+import type { JobResult, Mode, Task, WorkerInit, WorkerMessage, WorkerTask } from "./protocol";
 
 export type CodecState = "idle" | "loading" | "ready" | "failed";
 
@@ -73,6 +74,11 @@ export class Pool {
     return dropped;
   }
 
+  /** Stop work already running that `which` picks. Its result never arrives. */
+  abandon(which: (id: number) => boolean) {
+    for (const s of [...this.slots]) if (s.busy !== null && which(s.busy)) this.replace(s);
+  }
+
   dispose() {
     this.queue = [];
     for (const s of this.slots) s.worker.terminate();
@@ -85,12 +91,17 @@ export class Pool {
     worker.onmessage = (e: MessageEvent<WorkerMessage>) => this.message(slot, e.data);
     worker.onerror = (e) => {
       e.preventDefault();
-      this.crash(slot, `The codec worker stopped: ${e.message || "unknown error"}`);
+      if (this.slots.includes(slot)) this.crash(slot, `The codec worker stopped: ${e.message || "unknown error"}`);
     };
+    loadModule().then(
+      (module) => worker.postMessage({ module } satisfies WorkerInit),
+      (e: unknown) => this.message(slot, { type: "init-failed", reason: String(e instanceof Error ? e.message : e) }),
+    );
     return slot;
   }
 
   private message(slot: Slot, m: WorkerMessage) {
+    if (!this.slots.includes(slot)) return; // replaced since
     if (m.type === "ready") {
       slot.ready = true;
       this.onState("ready");
@@ -145,6 +156,7 @@ export class Pool {
           slot.worker.postMessage(task, [bytes]);
         },
         (e: unknown) => {
+          if (!this.slots.includes(slot)) return;
           slot.busy = null;
           this.onResult({ id: next.id, status: "failed", reason: `Could not read the file: ${String(e)}`, ms: 0 });
           this.pump();

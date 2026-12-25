@@ -32,8 +32,14 @@ interface VideoFacts {
   moov: Uint8Array | null;
 }
 
-/** Server jobs followed at once; each holds a connection open. */
+/**
+ * Server jobs followed at once, and files uploaded at once. Each holds a
+ * connection open, and HTTP/1.1 browsers allow six: one stays free.
+ */
 const MAX_WATCH = 3;
+const MAX_UPLOADS = 2;
+/** Files looked at together when they're added. */
+const MAX_DETECT = 8;
 
 const kept = (size: number, note: string): Estimate => ({ low: size, high: size, basis: "kept", note });
 const message = (e: unknown) => String(e instanceof Error ? e.message : e);
@@ -88,7 +94,7 @@ export class Batch {
   private nextPreview = -1;
 
   private uploads: number[] = [];
-  private uploading = false;
+  private uploading = 0;
   private abort = new AbortController();
   private toWatch: number[] = [];
   private watching = new Map<number, () => void>();
@@ -233,18 +239,23 @@ export class Batch {
       this.detecting -= videos.size;
     }
 
-    for (const { id } of added) {
-      if (epoch !== this.epoch) return;
-      const it = this.get(id);
-      if (!it) continue;
-      try {
-        await this.detect(c, it);
-      } catch (e) {
-        this.set(id, { status: "ready", category: "unsupported", estimate: kept(it.size, `it couldn't be read (${message(e)})`) });
+    // Mostly waiting for the disk, so several at a time.
+    const next = added.values();
+    const look = async () => {
+      for (const { id } of next) {
+        const it = this.get(id);
+        if (!it) continue;
+        try {
+          await this.detect(c, it);
+        } catch (e) {
+          this.set(id, { status: "ready", category: "unsupported", estimate: kept(it.size, `it couldn't be read (${message(e)})`) });
+        }
+        if (epoch !== this.epoch) return;
+        this.detecting--;
+        this.changed();
       }
-      this.detecting--;
-      this.changed();
-    }
+    };
+    await Promise.all(Array.from({ length: MAX_DETECT }, look));
     if (this.kind === "restore" && epoch === this.epoch) this.start();
   }
 
@@ -325,6 +336,8 @@ export class Batch {
     const ids = this.list.filter((it) => it.status === "ready" || it.status === "estimating").map((it) => it.id);
     const starting = new Set(ids);
     this.pool?.cancelQueued((id) => starting.has(id));
+    // Estimates still running would only hold up the real work.
+    this.pool?.abandon((id) => starting.has(id));
     for (const id of ids) {
       const it = this.routed(this.get(id)!);
       if (it.where === "none") {
@@ -381,7 +394,7 @@ export class Batch {
         this.set(r.id, {
           status: "done",
           outputSize: r.data.byteLength,
-          outputs: [{ name, size: r.data.byteLength, blob }],
+          outputs: [{ name, size: r.data.byteLength, blob, crc: r.crc }],
           method: r.method,
           quality: deviceQuality(r),
           ms: r.ms,
@@ -412,14 +425,15 @@ export class Batch {
   }
 
   private async pumpUploads(): Promise<void> {
-    if (this.uploading) return;
+    if (this.uploading >= MAX_UPLOADS) return;
     const id = this.uploads.shift();
     if (id === undefined) return;
     const it = this.get(id);
     if (!it || it.status !== "queued") return this.pumpUploads();
     const epoch = this.epoch;
     const signal = this.abort.signal;
-    this.uploading = true;
+    this.uploading++;
+    void this.pumpUploads(); // and another alongside
     try {
       let shown = 0;
       const progress = (base: number) => (sent: number) => {
@@ -448,7 +462,7 @@ export class Batch {
       if (epoch === this.epoch) this.set(id, { status: "failed", reason: `the upload failed: ${message(e)}`, progress: undefined });
     } finally {
       if (epoch === this.epoch) {
-        this.uploading = false;
+        this.uploading--;
         void this.pumpUploads();
       }
     }
@@ -487,7 +501,7 @@ export class Batch {
     this.epoch++;
     this.abort.abort();
     this.abort = new AbortController();
-    this.uploading = false;
+    this.uploading = 0;
     for (const id of [...queued, ...this.uploads, ...this.toWatch]) this.set(id, { status: "cancelled", progress: undefined });
     this.uploads = [];
     this.toWatch = [];
@@ -511,7 +525,7 @@ export class Batch {
     this.pool = null;
     this.abort.abort();
     this.abort = new AbortController();
-    this.uploading = false;
+    this.uploading = 0;
     this.uploads = [];
     for (const stop of this.watching.values()) stop();
     this.watching.clear();
@@ -548,7 +562,7 @@ export class Batch {
   /** Results made here, as one ZIP. Resolves false if the save was cancelled. */
   zipDevice(): Promise<boolean> {
     const files = this.list.flatMap((it) =>
-      it.status === "done" ? (it.outputs ?? []).flatMap((o) => (o.blob ? [{ name: o.name, blob: o.blob }] : [])) : [],
+      it.status === "done" ? (it.outputs ?? []).flatMap((o) => (o.blob && o.crc !== undefined ? [{ name: o.name, blob: o.blob, crc: o.crc }] : [])) : [],
     );
     const both = this.list.some((it) => it.status === "done" && it.where === "server");
     return saveZip(files, zipName(this.kind === "restore" ? "jpegs" : both ? "photos" : undefined));

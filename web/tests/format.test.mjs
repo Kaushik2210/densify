@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import zlib from "node:zlib";
+import { unzipSync } from "fflate";
 import { formatBytes, formatSaved, formatSeconds, outputName } from "../src/lib/format.ts";
 import { countPixels } from "../src/lib/media.ts";
 
@@ -40,6 +42,22 @@ test("ranges, clocks and names read naturally", async () => {
   assert.equal(formatClock(75), "1:15");
   assert.equal(formatClock(3725), "1:02:05");
   assert.equal(baseName("DCIM/100APPLE/IMG_0001.HEIC"), "IMG_0001.HEIC");
+});
+
+test("ZIPs open elsewhere, with the right names, contents and checksums", async () => {
+  const { crc32 } = await import("../src/lib/crc.ts");
+  const { zipBlob } = await import("../src/lib/zip.ts");
+  assert.equal(crc32(new TextEncoder().encode("123456789")), 0xcbf43926);
+  assert.equal(crc32(new Uint8Array(0)), 0);
+  const files = new Map([
+    ["trip/día 1.jxl", Uint8Array.from({ length: 70_001 }, (_, i) => (i * 7) % 251)],
+    ["empty.jxl", new Uint8Array(0)],
+  ]);
+  const zip = zipBlob([...files].map(([name, data]) => ({ name, blob: new Blob([data]), crc: crc32(data) })));
+  for (const [name, data] of files) assert.equal(crc32(data), zlib.crc32(data), name);
+  const opened = unzipSync(new Uint8Array(await zip.arrayBuffer()));
+  assert.deepEqual(Object.keys(opened), [...files.keys()]);
+  for (const [name, data] of files) assert.deepEqual(Buffer.from(opened[name]), Buffer.from(data));
 });
 
 test("pixels are read from JPEG and PNG headers, not from a thumbnail's", async () => {

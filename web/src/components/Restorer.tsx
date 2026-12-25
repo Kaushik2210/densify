@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { type Item, outcome } from "@/lib/batch";
 import type { Picked } from "@/lib/collect";
+import { warmUp } from "@/lib/codec";
 import { getBatch, type View } from "@/lib/engine";
 import { useFocusAfter } from "@/lib/focus";
 import { DropZone } from "./DropZone";
@@ -17,6 +18,7 @@ export function Restorer() {
   const [view, setView] = useState<View>(EMPTY);
   const [zipping, setZipping] = useState(false);
   useEffect(() => batch.attach(setView), [batch]);
+  useEffect(warmUp, []);
 
   const add = useCallback((picked: Picked[]) => void batch.add(picked), [batch]);
   const onDownload = useCallback((it: Item, n: number) => batch.download(it, n), [batch]);
@@ -47,7 +49,7 @@ export function Restorer() {
       />
       {codec.state === "loading" && (
         <p role="status" className="flex items-center gap-2 text-sm text-muted">
-          <Spinner /> Loading the codec (about 7 MB, once)…
+          <Spinner /> Loading the codec (once)…
         </p>
       )}
       {codec.state === "failed" && (

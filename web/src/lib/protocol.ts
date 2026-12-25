@@ -40,6 +40,9 @@ export type Task =
   | { task: "estimate"; id: number; gen: number; bytes: ArrayBuffer; settings: Settings }
   | { task: "preview"; id: number; bytes: ArrayBuffer };
 
+/** The first message a worker gets. */
+export type WorkerInit = { module: WebAssembly.Module };
+
 /** A task as the worker gets it, with the memory it may need in bytes. */
 export type WorkerTask = Task & { memory: number };
 
@@ -74,6 +77,8 @@ export type JobResult =
       id: number;
       status: "done";
       data: ArrayBuffer;
+      /** CRC-32 of `data`, for ZIPs. */
+      crc: number;
       /** Extension of the output file. */
       ext: "jxl" | "jpg";
       method: string;

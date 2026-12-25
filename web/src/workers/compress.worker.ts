@@ -3,7 +3,8 @@
 // photos, estimating sizes for the analyze step, and decoding JPEG XL for the
 // comparison slider. One task at a time; the pool runs several workers.
 import init, { classify, compress, decodePreview, estimate, isWorthKeeping, reserve, restoreJpeg } from "../wasm/densify_wasm.js";
-import type { Basis, JobResult, Task, Verification, WorkerMessage, WorkerTask } from "../lib/protocol";
+import { crc32 } from "../lib/crc";
+import type { Basis, JobResult, Task, Verification, WorkerInit, WorkerMessage, WorkerTask } from "../lib/protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (m: WorkerMessage, transfer: Transferable[] = []) => scope.postMessage(m, transfer);
@@ -16,13 +17,15 @@ let memory: WebAssembly.Memory | undefined;
 /** Whether a crash is down to memory: wasm can address 4 GB, and got most of the way. */
 const outOfMemory = () => (memory?.buffer.byteLength ?? 0) > 2.5 * 2 ** 30;
 
-const ready = init({ module_or_path: new URL("../wasm/densify_wasm_bg.wasm", import.meta.url) }).then(
-  (wasm) => {
-    memory = wasm.memory;
-    post({ type: "ready" });
-  },
-  (e: unknown) => post({ type: "init-failed", reason: String(e) }),
-);
+/** Start the codec the page compiled, so each worker doesn't load its own. */
+const start = (module: WebAssembly.Module) =>
+  init({ module_or_path: module }).then(
+    (wasm) => {
+      memory = wasm.memory;
+      post({ type: "ready" });
+    },
+    (e: unknown) => post({ type: "init-failed", reason: String(e) }),
+  );
 
 // Phone media goes to the densify server or CLI. HEIC is decoded there
 // because its HEVC images need a decoder that browsers don't expose to pages
@@ -56,6 +59,7 @@ function compressOrRestore(task: Extract<Task, { task: "compress" }>, ms: () => 
         id: task.id,
         status: "done",
         data: bytes.buffer as ArrayBuffer,
+        crc: crc32(bytes),
         ext: "jpg",
         method: "restore",
         verification: "restored",
@@ -85,6 +89,7 @@ function compressOrRestore(task: Extract<Task, { task: "compress" }>, ms: () => 
         id: task.id,
         status: "done",
         data: data.buffer as ArrayBuffer,
+        crc: crc32(data),
         ext: "jxl",
         method: out.method,
         verification: out.verification as Verification,
@@ -148,14 +153,14 @@ function transferables(r: JobResult): Transferable[] {
   return [];
 }
 
-scope.onmessage = async (event: MessageEvent<WorkerTask>) => {
-  await ready;
+scope.onmessage = (event: MessageEvent<WorkerInit | WorkerTask>) => {
+  if ("module" in event.data) return void start(event.data.module);
   const task = event.data;
-  const start = performance.now();
+  const began = performance.now();
   let result: JobResult;
   try {
     if (task.task === "compress") reserve(task.memory);
-    result = run(task, start);
+    result = run(task, began);
   } catch (e) {
     // A Rust panic aborts the wasm instance; the pool replaces this worker.
     result = {
@@ -164,7 +169,7 @@ scope.onmessage = async (event: MessageEvent<WorkerTask>) => {
       reason: outOfMemory()
         ? "This photo needs more memory than a browser page can use. Exact mode needs less, and the densify command-line tool has no such limit. The original is untouched."
         : `The codec stopped on this file (${String(e instanceof Error ? e.message : e)}). The original is untouched.`,
-      ms: performance.now() - start,
+      ms: performance.now() - began,
       crashed: true,
     };
   }

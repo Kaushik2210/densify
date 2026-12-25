@@ -363,7 +363,7 @@ Docker image runs.
   (tus, resumable) to a densify server and followed live over server-sent events. Results show
   each file's size before and after, its quality check (bit-exact, pixel-exact, SSIMULACRA2 or
   VMAF), a before/after comparison slider (frames for video), and downloads one by one or as
-  a ZIP: built in the browser with fflate for photos, streamed by the server for the rest.
+  a ZIP: built in the browser for photos, streamed by the server for the rest.
 - **Restore** (`/restore`): exact-mode JPEG XL back to the original JPEG, byte for byte.
 - **About** (`/about`): what exact and visual mean, why HEIC gains are small, the Live Photo,
   Motion Photo and Dolby Vision caveats, the privacy model, and benchmarks.

@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type Item, isWaiting, outcome, plan, summarize, totals } from "@/lib/batch";
 import type { Picked } from "@/lib/collect";
+import { warmUp } from "@/lib/codec";
 import { getBatch, type View } from "@/lib/engine";
 import { baseName, formatBytes, formatSaved } from "@/lib/format";
 import { CATEGORY_ORDER, SERVER_CATEGORIES } from "@/lib/media";
@@ -40,6 +41,7 @@ export function Compressor() {
   const [notice, setNotice] = useState("");
 
   useEffect(() => batch.attach(setView), [batch]);
+  useEffect(warmUp, []);
 
   const [checking, setChecking] = useState(false);
   const found = useCallback(
@@ -150,7 +152,7 @@ export function Compressor() {
 
       {codec.state === "loading" && (
         <p role="status" className="flex items-center gap-2 text-sm text-muted">
-          <Spinner /> Loading the codec (about 7 MB, once)…
+          <Spinner /> Loading the codec (once)…
         </p>
       )}
       {codec.state === "failed" && (
