@@ -62,6 +62,21 @@ fn rgb(sample: &impl Fn(usize) -> f32, channels: u32, pixel: usize) -> [f32; 3] 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decoded samples can fall outside 0 to 1, and black has no light at all.
+    #[test]
+    fn samples_at_and_past_the_ends_still_score() {
+        let a: Vec<f32> = (0..64 * 64 * 3).map(|i| (i % 7) as f32 / 6.0).collect();
+        let b: Vec<f32> = a.iter().map(|v| (v - 0.5) * 1.02 + 0.5).collect();
+        let score = |b: &[f32]| ssimulacra2(64, 64, (&a, 3), (b, 3)).unwrap();
+        assert!((score(&a) - 100.0).abs() < 1e-6);
+        let off = score(&b);
+        assert!(off.is_finite() && off < 100.0, "{off}");
+        let black = vec![0.0; a.len()];
+        let same = ssimulacra2(64, 64, (&black, 3), (&black, 3)).unwrap();
+        assert!((same - 100.0).abs() < 1e-6, "{same}");
+    }
+
     use ssimulacra2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
 
     /// Reading by rows gives what the original whole-image version gives, for

@@ -6,7 +6,6 @@
 //! stream through. Only the half-size images for the next scale are kept.
 
 use yuvxyb::{ColorPrimaries, LinearRgb, Rgb, TransferCharacteristic};
-use yuvxyb_math::cbrtf;
 
 use crate::blur::consts::{
     MUL_IN_1, MUL_IN_3, MUL_IN_5, MUL_PREV2_1, MUL_PREV2_3, MUL_PREV2_5, MUL_PREV_1, MUL_PREV_3,
@@ -50,14 +49,15 @@ pub fn compute_srgb_ssimulacra2_by_rows(
     let mut msssim = Msssim::default();
     let mut scale = Scale::new(width, height);
     let mut half = [Half::new(width, height), Half::new(width, height)];
+    let to_linear = ToLinear::new()?;
     let mut y = 0;
     while y < height {
         let rows = BAND.min(height - y);
         let mut a = Vec::with_capacity(width * rows);
         let mut b = Vec::with_capacity(width * rows);
         read(y, rows, &mut a, &mut b);
-        let a = linear(a, width, rows)?;
-        let b = linear(b, width, rows)?;
+        let a = to_linear.apply(a, width, rows)?;
+        let b = to_linear.apply(b, width, rows)?;
         half[0].push(&a, width);
         half[1].push(&b, width);
         scale.push(&a, &b);
@@ -90,6 +90,41 @@ pub fn compute_srgb_ssimulacra2_by_rows(
     Ok(msssim.score())
 }
 
+/// yuvxyb's sRGB tone curve, with the 256 values an 8-bit image can have worked
+/// out once: a `powf` for every sample takes longer than a blur.
+struct ToLinear([(f32, f32); 256]);
+
+impl ToLinear {
+    fn new() -> Result<Self, Ssimulacra2Error> {
+        let values: [f32; 256] = std::array::from_fn(|i| i as f32 / 255.0);
+        let curve = linear(values.map(|v| [v; 3]).to_vec(), 256, 1)?;
+        Ok(ToLinear(std::array::from_fn(|i| (values[i], curve[i][0]))))
+    }
+
+    fn apply(
+        &self,
+        pixels: Vec<[f32; 3]>,
+        width: usize,
+        rows: usize,
+    ) -> Result<Vec<[f32; 3]>, Ssimulacra2Error> {
+        let known = |v: f32| {
+            let (from, to) = self.0[usize::from((v * 255.0 + 0.5) as u8)];
+            (from == v).then_some(to)
+        };
+        // All or nothing: an image either has 8 bits or it doesn't.
+        if pixels.len() == width * rows {
+            let table: Option<Vec<[f32; 3]>> = pixels
+                .iter()
+                .map(|&[r, g, b]| Some([known(r)?, known(g)?, known(b)?]))
+                .collect();
+            if let Some(linear) = table {
+                return Ok(linear);
+            }
+        }
+        linear(pixels, width, rows)
+    }
+}
+
 fn linear(
     data: Vec<[f32; 3]>,
     width: usize,
@@ -106,6 +141,19 @@ fn linear(
     LinearRgb::try_from(rgb)
         .map(LinearRgb::into_data)
         .map_err(|_| Ssimulacra2Error::LinearRgbConversionFailed)
+}
+
+/// `yuvxyb_math::cbrtf` for positive numbers, which gives the same result to the
+/// last bit but can be inlined, so the compiler does several at a time.
+#[inline(always)]
+fn cbrt(x: f32) -> f32 {
+    let mut t = f64::from(f32::from_bits(x.to_bits() / 3 + 709_958_130));
+    let x = f64::from(x);
+    for _ in 0..2 {
+        let cube = t * t * t;
+        t = t * (x + x + cube) / (x + cube + cube);
+    }
+    t as f32
 }
 
 /// An image halved in both directions, as `downscale_by_2` does it.
@@ -203,17 +251,22 @@ fn positive_xyb(rgb: &[[f32; 3]]) -> [Vec<f32>; 3] {
         ],
     ];
     const BIAS: f32 = 0.003_793_073_4;
-    let bias_root = cbrtf(BIAS);
-    let mut out = [(); 3].map(|()| Vec::with_capacity(rgb.len()));
-    for p in rgb {
-        let [l, m, s] = M.map(|m| {
-            let v = fma(m[0], p[0], fma(m[1], p[1], fma(m[2], p[2], BIAS)));
-            cbrtf(if v < 0.0 { 0.0 } else { v }) - bias_root
-        });
-        let (x, y) = (0.5 * (l - m), 0.5 * (l + m));
-        out[0].push(fma(x, 14.0, 0.42));
-        out[1].push(y + 0.01);
-        out[2].push((s - y) + 0.55);
+    let bias_root = cbrt(BIAS);
+    // Plane by plane, which vectorises.
+    let mut out = M.map(|m| {
+        rgb.iter()
+            .map(|p| {
+                let v = fma(m[0], p[0], fma(m[1], p[1], fma(m[2], p[2], BIAS)));
+                cbrt(if v < 0.0 { 0.0 } else { v }) - bias_root
+            })
+            .collect::<Vec<f32>>()
+    });
+    let [l, m, s] = &mut out;
+    for ((l, m), s) in l.iter_mut().zip(m).zip(s) {
+        let (x, y) = (0.5 * (*l - *m), 0.5 * (*l + *m));
+        *l = fma(x, 14.0, 0.42);
+        *m = y + 0.01;
+        *s = (*s - y) + 0.55;
     }
     out
 }
