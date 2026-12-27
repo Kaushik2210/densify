@@ -58,6 +58,33 @@ test("photos are compressed in the browser and never uploaded", async ({ page })
   expect(writes, "no file contents sent anywhere").toEqual([]);
 });
 
+test("results that aren't saved yet are hard to lose", async ({ page }) => {
+  await page.goto("/");
+  const title = await page.title();
+  await page.locator("input[type=file][multiple]").setInputFiles([media("photo.jpg"), media("scan.png")]);
+  await page.getByRole("button", { name: "Start (2 files)" }).click();
+  // Seen from another tab, the title says how far it is.
+  await expect(page).toHaveTitle(/^\([01]\/2\) /);
+  await expect(page.getByText("These 2 results are only in this tab until you download them.")).toBeVisible({ timeout: 90_000 });
+  await expect(page).toHaveTitle(title);
+
+  // Leaving asks first. Staying keeps the results.
+  const asked = page.waitForEvent("dialog");
+  const leaving = page.evaluate(() => location.reload());
+  const dialog = await asked;
+  expect(dialog.type()).toBe("beforeunload");
+  await dialog.dismiss();
+  await leaving;
+
+  // One saved, one still to lose: clearing takes a second press.
+  await download(page, page.getByRole("button", { name: "Download photo.jxl" }));
+  await expect(page.getByText("This result is only in this tab until you download it.")).toBeVisible();
+  await page.getByRole("button", { name: "Clear list" }).click();
+  await expect(page.getByRole("list", { name: "Files" })).toBeVisible();
+  await page.getByRole("button", { name: "Clear 1 unsaved result?" }).click();
+  await expect(page.getByRole("list", { name: "Files" })).toBeHidden();
+});
+
 test("an exact-mode JPEG restores to the identical file", async ({ page }) => {
   const writes = watchWrites(page);
   await page.goto("/");

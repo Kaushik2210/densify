@@ -53,6 +53,15 @@ export function formatSavedRange(input: number, low: number, high: number): stri
   return most === least ? most : `${least.replace("%", "")}–${most}`;
 }
 
+/** Time to go, e.g. "about 9 min left". */
+export function formatLeft(ms: number): string {
+  if (ms < 60_000) return "less than a minute left";
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 60) return `about ${minutes} min left`;
+  const [h, m] = [Math.floor(minutes / 60), minutes % 60];
+  return `about ${h} h${m ? ` ${m} min` : ""} left`;
+}
+
 /** Seconds as m:ss or h:mm:ss, e.g. 75 → "1:15". */
 export function formatClock(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));

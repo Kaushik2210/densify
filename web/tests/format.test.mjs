@@ -33,7 +33,12 @@ test("output names swap the extension, keep folders and dedupe", () => {
 });
 
 test("ranges, clocks and names read naturally", async () => {
-  const { formatRange, formatSavedRange, formatClock, baseName } = await import("../src/lib/format.ts");
+  const { formatRange, formatSavedRange, formatClock, formatLeft, baseName } = await import("../src/lib/format.ts");
+  assert.equal(formatLeft(20_000), "less than a minute left");
+  assert.equal(formatLeft(61_000), "about 1 min left");
+  assert.equal(formatLeft(8.6 * 60_000), "about 9 min left");
+  assert.equal(formatLeft(125 * 60_000), "about 2 h 5 min left");
+  assert.equal(formatLeft(119.8 * 60_000), "about 2 h left");
   assert.equal(formatRange(1_200_000, 1_600_000), "1.2 – 1.6 MB");
   assert.equal(formatRange(800_000, 1_600_000), "800 kB – 1.6 MB");
   assert.equal(formatRange(5000, 5000), "5.0 kB");

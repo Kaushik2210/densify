@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { combine, fromView, outcome, plan, route, summarize, totals } from "../src/lib/batch.ts";
+import { combine, fromView, memoryNeeded, outcome, plan, route, summarize, timeLeft, totals, unsaved } from "../src/lib/batch.ts";
 import { CATEGORY_ORDER } from "../src/lib/media.ts";
 import { DEFAULT_SETTINGS as S } from "../src/lib/protocol.ts";
 
@@ -114,4 +114,46 @@ test("server job views map onto files", () => {
   assert.equal(done.frames.length, 1);
   assert.equal(fromView({ ...view, status: "failed", message: "ffmpeg stopped" }).reason, "ffmpeg stopped");
   assert.equal(fromView({ ...view, status: "cancelled" }).reason, "stopped");
+});
+
+test("time left follows the pace of this run", () => {
+  const photo = (o) => ({ id: 1, path: "a.jpg", size: 10, where: "device", started: 1000, ...o });
+  const done = photo({ status: "done", ended: 61_000 });
+  const working = photo({ status: "working" });
+  const queued = photo({ status: "queued" });
+
+  // Nothing finished yet, or nothing running: no guess.
+  assert.equal(timeLeft([working, queued], 30_000), undefined);
+  assert.equal(timeLeft([done], 70_000), undefined);
+  // A photo a minute: two to go, the first of them half way.
+  assert.equal(timeLeft([done, working, queued], 91_000), 90_000);
+  // Slower than expected: it waits at one photo less, rather than reach zero.
+  assert.equal(timeLeft([done, working, queued], 400_000), 60_000);
+  // Bigger files take longer.
+  assert.equal(timeLeft([done, photo({ status: "working", size: 20 })], 61_000), 120_000);
+  // An earlier run doesn't count, and neither do files that never ran.
+  const earlier = photo({ status: "done", started: 0, ended: 900 });
+  assert.equal(timeLeft([earlier, working], 30_000), undefined);
+  assert.equal(timeLeft([photo({ status: "skipped", ended: 1001 }), working], 30_000), undefined);
+  // The server reports its own progress.
+  assert.equal(timeLeft([done, working, photo({ status: "working", where: "server" })], 91_000), undefined);
+});
+
+test("results made here count as unsaved until they're downloaded", () => {
+  const out = { name: "a.jxl", size: 1 };
+  const made = { status: "done", where: "device", outputs: [{ ...out, blob: {} }] };
+  assert.equal(unsaved([made, { ...made, saved: true }, { ...made, status: "working" }]), 1);
+  assert.equal(unsaved([{ status: "done", where: "server", outputs: [{ ...out, href: "/x" }] }]), 0);
+});
+
+test("two 24-megapixel camera photos fit a 16 GB computer's share, and no format is underestimated", () => {
+  const pixels = 6016 * 4016;
+  const need = (over, jpeg) => memoryNeeded("compress", { ...S, ...over }, { pixels, jpeg });
+  const share = 16 * 0.25 * 2 ** 30;
+  assert.ok(2 * need({ mode: "visual", effort: 5 }, true) < share);
+  // Peaks measured on a photo this size, in bytes.
+  assert.ok(need({ mode: "visual", effort: 5 }, true) > 1307 * 2 ** 20);
+  assert.ok(need({ mode: "visual", effort: 7 }, true) > 2137 * 2 ** 20);
+  assert.ok(need({ mode: "exact" }, true) < need({ mode: "visual", effort: 5 }, true));
+  assert.ok(need({ mode: "visual", effort: 5 }, false) > need({ mode: "visual", effort: 7 }, true));
 });

@@ -1,16 +1,18 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { type Item, isWaiting, outcome, plan, summarize, totals } from "@/lib/batch";
+import { type Item, isRunning, isWaiting, outcome, plan, summarize, timeLeft, totals, unsaved } from "@/lib/batch";
 import type { Picked } from "@/lib/collect";
 import { warmUp } from "@/lib/codec";
 import { getBatch, type View } from "@/lib/engine";
-import { baseName, formatBytes, formatSaved } from "@/lib/format";
+import { baseName, formatBytes, formatLeft, formatSaved } from "@/lib/format";
 import { CATEGORY_ORDER, SERVER_CATEGORIES } from "@/lib/media";
 import type { Settings } from "@/lib/protocol";
 import { useFocusAfter } from "@/lib/focus";
+import { useNow, useRunTitle, useScreenOn } from "@/lib/run";
 import { SERVER, type ServerInfo, serverInfo } from "@/lib/server";
 import { PHOTOS_ONLY, SOURCE } from "@/lib/site";
 import { Analysis } from "./Analysis";
+import { ClearButton } from "./ClearButton";
 import { Compare, type CompareSource } from "./Compare";
 import { DropZone } from "./DropZone";
 import { FileList } from "./FileList";
@@ -18,6 +20,8 @@ import { DownloadIcon, Spinner } from "./Icons";
 import { SettingsPanel } from "./Settings";
 
 const noSubscribe = () => () => {};
+/** Bytes of photos left that take a while: about two large ones. */
+const LONG_RUN = 20e6;
 const EMPTY: View = { items: [], detecting: 0, codec: { state: "idle" } };
 
 const button =
@@ -88,6 +92,14 @@ export function Compressor() {
   const total = useMemo(() => totals(rows), [rows]);
   const waiting = useMemo(() => plan(items), [items]);
   const o = useMemo(() => outcome(items), [items]);
+  const running = o.running > 0;
+  const now = useNow(running);
+  const left = running ? timeLeft(items, now) : undefined;
+  const loose = unsaved(items);
+  useRunTitle(o.started - o.running, o.started);
+  useScreenOn(running);
+  // Worth saying when there's time to go and look at something else.
+  const big = items.reduce((sum, it) => sum + (it.where === "device" && isRunning(it.status) ? it.size : 0), 0) > LONG_RUN;
 
   const focusOn = useFocusAfter();
   const start = useCallback(() => {
@@ -216,7 +228,8 @@ export function Compressor() {
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <h2 id="results-heading" tabIndex={-1} className="text-base font-semibold">
-                {o.running > 0 ? `Working… ${o.started - o.running} of ${o.started} finished` : "Results"}
+                {running ? `Working… ${o.started - o.running} of ${o.started} finished` : "Results"}
+                {left !== undefined && <span className="font-normal text-muted">, {formatLeft(left)}</span>}
               </h2>
               {o.done > 0 && (
                 <p className="tabular font-mono text-sm text-muted">
@@ -241,11 +254,7 @@ export function Compressor() {
                   Stop
                 </button>
               )}
-              {o.running === 0 && (
-                <button type="button" onClick={clear} className={button}>
-                  Clear list
-                </button>
-              )}
+              {o.running === 0 && <ClearButton unsaved={loose} onClear={clear} className={button} />}
               {deviceDone > 0 && (
                 <button type="button" onClick={zipDevice} disabled={zipping} className={serverDone ? button : primary}>
                   {zipping ? <Spinner /> : <DownloadIcon className="size-4" />}
@@ -274,6 +283,18 @@ export function Compressor() {
                 style={{ width: `${((o.started - o.running) / o.started) * 100}%` }}
               />
             </div>
+          )}
+          {big && (
+            <p className="text-sm text-muted">
+              Browsers slow down hidden tabs, so keep this one in view for full speed. In its own window, beside your other
+              work, is fine.
+            </p>
+          )}
+          {!running && loose > 0 && (
+            <p className="text-sm text-muted">
+              {loose === 1 ? "This result is" : `These ${loose} results are`} only in this tab until you download{" "}
+              {loose === 1 ? "it" : "them"}.
+            </p>
           )}
           {notice && (
             <p role="alert" className="text-sm text-danger">

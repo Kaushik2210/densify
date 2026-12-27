@@ -1,13 +1,13 @@
 // Runs a batch: sniffs and estimates dropped files, then compresses photos
 // in workers and sends video and phone media to the densify server. It lives
 // outside React, one per page kind, so moving between pages doesn't stop it.
-import { type Estimate, type Item, type Quality, combine, fromView, isEnded, isRunning, isWaiting, route } from "./batch";
+import { type Estimate, type Item, type Quality, combine, fromView, isEnded, isRunning, isWaiting, memoryNeeded, route, unsaved } from "./batch";
 import type { Picked } from "./collect";
 import { type Codec, loadCodec } from "./codec";
 import { baseName, outputName } from "./format";
 import { findLivePhotos } from "./live";
 import { asCategory, countPixels, findMoov, readHead } from "./media";
-import { type CodecState, Pool, memoryNeeded } from "./pool";
+import { type CodecState, Pool } from "./pool";
 import { DEFAULT_SETTINGS, type Basis, type JobResult, type Settings } from "./protocol";
 import { type ServerInfo, createJob, deleteJob, downloadResult, downloadZip, upload, watch } from "./server";
 import { save, saveZip, zipName } from "./zip";
@@ -82,8 +82,8 @@ export class Batch {
   private pool: Pool | null = null;
   private codec: Codec | null = null;
   private videos = new Map<number, VideoFacts>();
-  /** Size in pixels of each photo, which decides how many run at once. */
-  private pixels = new Map<number, number>();
+  /** What each photo's memory use depends on, which decides how many run at once. */
+  private photos = new Map<number, { pixels: number; jpeg: boolean }>();
   /** Bumped when settings change and at Start: older estimates are ignored. */
   private gen = 0;
   /** Bumped when the batch is cleared or stopped: older uploads give up. */
@@ -172,7 +172,8 @@ export class Batch {
   private unloadGuard = (e: BeforeUnloadEvent) => e.preventDefault();
   private guarded = false;
   private guardUnload() {
-    const busy = this.list.some((it) => isRunning(it.status));
+    // Results made here are only in this page until they're saved.
+    const busy = this.list.some((it) => isRunning(it.status)) || unsaved(this.list) > 0;
     if (busy === this.guarded || typeof window === "undefined") return;
     this.guarded = busy;
     if (busy) window.addEventListener("beforeunload", this.unloadGuard);
@@ -284,14 +285,14 @@ export class Batch {
     } else if (category === "unsupported") {
       this.set(it.id, { status: "ready", category, estimate: kept(it.size, "not a format densify handles") });
     } else {
-      this.pixels.set(it.id, await countPixels(it.file));
+      this.photos.set(it.id, { pixels: await countPixels(it.file), jpeg: head[0] === 0xff && head[1] === 0xd8 });
       this.set(it.id, { status: "estimating", category });
       this.requestEstimate(it.id);
     }
   }
 
-  private pixelsOf(it: Item): number {
-    return this.pixels.get(it.id) ?? it.file.size * 2;
+  private photo(it: Item) {
+    return this.photos.get(it.id) ?? { pixels: it.file.size * 2, jpeg: false };
   }
 
   private requestEstimate(id: number) {
@@ -299,7 +300,7 @@ export class Batch {
     if (!it) return;
     const gen = this.gen;
     const settings = this.settings;
-    this.getPool().add({ id, file: it.file, memory: memoryNeeded("estimate", settings.mode, this.pixelsOf(it)), make: (bytes) => ({ task: "estimate", id, gen, bytes, settings }) });
+    this.getPool().add({ id, file: it.file, memory: memoryNeeded("estimate", settings, this.photo(it)), make: (bytes) => ({ task: "estimate", id, gen, bytes, settings }) });
   }
 
   private companionEstimate(it: Item): Estimate {
@@ -335,6 +336,7 @@ export class Batch {
     const settings = this.settings;
     const ids = this.list.filter((it) => it.status === "ready" || it.status === "estimating").map((it) => it.id);
     const starting = new Set(ids);
+    const started = performance.now();
     this.pool?.cancelQueued((id) => starting.has(id));
     // Estimates still running would only hold up the real work.
     this.pool?.abandon((id) => starting.has(id));
@@ -343,10 +345,10 @@ export class Batch {
       if (it.where === "none") {
         this.set(id, { status: "skipped", where: "none", reason: it.why, settings });
       } else if (it.where === "device") {
-        this.set(id, { status: "queued", where: "device", settings });
-        this.getPool().add({ id, file: it.file, memory: memoryNeeded("compress", settings.mode, this.pixelsOf(it)), make: (bytes) => ({ task: "compress", id, bytes, settings }) });
+        this.set(id, { status: "queued", where: "device", settings, started });
+        this.getPool().add({ id, file: it.file, memory: memoryNeeded("compress", settings, this.photo(it)), make: (bytes) => ({ task: "compress", id, bytes, settings }) });
       } else {
-        this.set(id, { status: "queued", where: "server", stage: "waiting to upload", settings });
+        this.set(id, { status: "queued", where: "server", stage: "waiting to upload", settings, started });
         this.uploads.push(id);
       }
     }
@@ -398,11 +400,12 @@ export class Batch {
           method: r.method,
           quality: deviceQuality(r),
           ms: r.ms,
+          ended: performance.now(),
         });
         break;
       }
       case "nogain":
-        this.set(r.id, { status: "nogain", outputSize: r.outputSize, ms: r.ms });
+        this.set(r.id, { status: "nogain", outputSize: r.outputSize, ms: r.ms, ended: performance.now() });
         break;
       case "skipped":
       case "failed": {
@@ -529,7 +532,7 @@ export class Batch {
     this.uploads = [];
     for (const stop of this.watching.values()) stop();
     this.watching.clear();
-    this.pixels.clear();
+    this.photos.clear();
     this.toWatch = [];
     for (const it of this.list) if (it.jobId) void deleteJob(it.jobId);
     for (const p of this.previews.values()) p.reject(new Error("cleared"));
@@ -555,17 +558,23 @@ export class Batch {
 
   download(it: Item, n: number) {
     const o = it.outputs?.[n];
-    if (o?.blob) save(o.blob, o.name);
+    if (o?.blob) {
+      save(o.blob, o.name);
+      this.set(it.id, { saved: true });
+    }
     else if (o?.href) downloadResult(o.href);
   }
 
   /** Results made here, as one ZIP. Resolves false if the save was cancelled. */
-  zipDevice(): Promise<boolean> {
-    const files = this.list.flatMap((it) =>
-      it.status === "done" ? (it.outputs ?? []).flatMap((o) => (o.blob && o.crc !== undefined ? [{ name: o.name, blob: o.blob, crc: o.crc }] : [])) : [],
+  async zipDevice(): Promise<boolean> {
+    const made = this.list.filter((it) => it.status === "done" && it.outputs?.some((o) => o.blob));
+    const files = made.flatMap((it) =>
+      (it.outputs ?? []).flatMap((o) => (o.blob && o.crc !== undefined ? [{ name: o.name, blob: o.blob, crc: o.crc }] : [])),
     );
     const both = this.list.some((it) => it.status === "done" && it.where === "server");
-    return saveZip(files, zipName(this.kind === "restore" ? "jpegs" : both ? "photos" : undefined));
+    const saved = await saveZip(files, zipName(this.kind === "restore" ? "jpegs" : both ? "photos" : undefined));
+    if (saved) for (const it of made) this.set(it.id, { saved: true });
+    return saved;
   }
 
   /** Server results, as one ZIP the server streams. */

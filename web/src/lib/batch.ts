@@ -95,6 +95,11 @@ export interface Item {
   reason?: string;
   notes?: string[];
   ms?: number;
+  /** When Start was pressed for it, and when it ended (`performance.now()`). */
+  started?: number;
+  ended?: number;
+  /** Its results were downloaded. */
+  saved?: boolean;
   jobId?: string;
   frames?: Frame[];
 }
@@ -241,6 +246,28 @@ export function outcome(items: Item[]) {
   return o;
 }
 
+/**
+ * Milliseconds left in this run at the pace so far, by file size. Undefined until
+ * a file has finished, and with files on the server, which says how far it is.
+ */
+export function timeLeft(items: Item[], now: number): number | undefined {
+  const running = items.filter((it) => isRunning(it.status));
+  if (running.length === 0 || running.some((it) => it.where !== "device")) return undefined;
+  const since = Math.min(...running.map((it) => it.started ?? now));
+  const ran = items.filter((it) => (it.status === "done" || it.status === "nogain") && it.where === "device" && (it.ended ?? 0) > since);
+  if (ran.length === 0) return undefined;
+  const bytes = (list: Item[]) => list.reduce((sum, it) => sum + it.size, 0);
+  const last = Math.max(...ran.map((it) => it.ended!));
+  const perByte = (last - since) / bytes(ran);
+  const left = bytes(running) * perByte;
+  // Time since the last one finished went into the next, up to what one takes.
+  return left - Math.min(now - last, left / running.length);
+}
+
+/** Results made in this browser that would be lost with the page. */
+export const unsaved = (items: Item[]) =>
+  items.filter((it) => it.status === "done" && !it.saved && it.outputs?.some((o) => o.blob)).length;
+
 export function qualityOf(v: ServerVerification | undefined): Quality | undefined {
   switch (v?.kind) {
     case "bit_exact":
@@ -307,3 +334,20 @@ export function fromView(v: JobView): Partial<Item> {
 
 /** Whether a server-side file category needs the server at all. */
 export const needsServer = (c: Category) => SERVER_CATEGORIES.has(c);
+
+/**
+ * Memory a photo may need, from measured peaks per pixel, rounded up. A JPEG is
+ * lighter: exact mode repacks it without decoding, and visual mode at low effort
+ * keeps fewer copies. Other formats are always tried losslessly too, which isn't.
+ */
+export function memoryNeeded(
+  task: "compress" | "estimate",
+  s: Pick<Settings, "mode" | "effort">,
+  { pixels, jpeg }: { pixels: number; jpeg: boolean },
+): number {
+  // An estimate works on samples, but may have to try exact mode.
+  if (task === "estimate") return pixels * (jpeg ? 30 : 60);
+  if (!jpeg) return pixels * 115;
+  if (s.mode === "exact") return pixels * 30;
+  return pixels * (s.effort <= 5 ? 66 : 105);
+}

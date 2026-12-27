@@ -1,10 +1,12 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { type Item, outcome } from "@/lib/batch";
+import { type Item, outcome, unsaved } from "@/lib/batch";
 import type { Picked } from "@/lib/collect";
 import { warmUp } from "@/lib/codec";
 import { getBatch, type View } from "@/lib/engine";
 import { useFocusAfter } from "@/lib/focus";
+import { useRunTitle, useScreenOn } from "@/lib/run";
+import { ClearButton } from "./ClearButton";
 import { DropZone } from "./DropZone";
 import { FileList } from "./FileList";
 import { DownloadIcon, Spinner } from "./Icons";
@@ -24,6 +26,8 @@ export function Restorer() {
   const onDownload = useCallback((it: Item, n: number) => batch.download(it, n), [batch]);
   const { items, codec } = view;
   const o = useMemo(() => outcome(items), [items]);
+  useRunTitle(o.started - o.running, o.started);
+  useScreenOn(o.running > 0);
   const focusOn = useFocusAfter();
   const clear = useCallback(() => {
     batch.clear();
@@ -70,11 +74,7 @@ export function Restorer() {
               </p>
             </div>
             <div className="flex gap-2">
-              {finished && (
-                <button type="button" onClick={clear} className={button}>
-                  Clear list
-                </button>
-              )}
+              {finished && <ClearButton unsaved={unsaved(items)} onClear={clear} className={button} />}
               {restored > 0 && (
                 <button
                   type="button"

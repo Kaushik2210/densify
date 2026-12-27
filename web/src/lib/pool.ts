@@ -3,7 +3,7 @@
 // need gigabytes while they're encoded, so fewer of them run at once: past the
 // memory a computer has free, it swaps to disk and everything crawls.
 import { loadModule } from "./codec";
-import type { JobResult, Mode, Task, WorkerInit, WorkerMessage, WorkerTask } from "./protocol";
+import type { JobResult, Task, WorkerInit, WorkerMessage, WorkerTask } from "./protocol";
 
 export type CodecState = "idle" | "loading" | "ready" | "failed";
 
@@ -11,24 +11,16 @@ export type CodecState = "idle" | "loading" | "ready" | "failed";
 export interface Pending {
   id: number;
   file: Blob;
-  /** Bytes of memory it may need; see `memoryNeeded`. */
+  /** Bytes of memory it may need; see `memoryNeeded` in batch.ts. */
   memory: number;
   make: (bytes: ArrayBuffer) => Task;
-}
-
-/** Peak codec memory per pixel, measured on 24-megapixel photos and rounded up. */
-const BYTES_PER_PIXEL = { visual: 124, exact: 78 };
-
-/** An estimate rarely needs a tenth of it, but may have to try exact mode. */
-export function memoryNeeded(task: "compress" | "estimate", mode: Mode, pixels: number): number {
-  return pixels * (task === "compress" ? BYTES_PER_PIXEL[mode] : 60);
 }
 
 /** Memory the pool may plan to use, in bytes. */
 function memoryBudget(): number {
   // Chromium says roughly how much RAM there is; elsewhere, assume 8 GB.
   const gb = typeof navigator !== "undefined" ? ((navigator as { deviceMemory?: number }).deviceMemory ?? 8) : 8;
-  return Math.min(gb, 16) * 0.3 * 2 ** 30;
+  return Math.min(gb, 16) * 0.25 * 2 ** 30;
 }
 
 interface Slot {

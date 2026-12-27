@@ -224,9 +224,10 @@ Without them, videos stay pending and `densify resume` picks them up once ffmpeg
 Known limitations:
 
 - In the browser, visual mode handles photos up to about 30 megapixels and exact mode about 45:
-  encoding needs roughly 120 bytes per pixel and a page's wasm can address 4 GB. A 24-megapixel
-  photo takes 20 to 30 seconds, and as many run at once as fit in a third of the computer's
-  memory. The CLI has no such limit. The browser build uses WebAssembly SIMD (Safari 16.4 or later).
+  a page's wasm can address 4 GB. A 24-megapixel JPEG needs about 1.3 GB in visual mode, and as
+  many photos run at once as fit in a quarter of the computer's memory. Browsers slow down
+  hidden tabs, so keep the page in view during a long run. The CLI has no such
+  limit. The browser build uses WebAssembly SIMD (Safari 16.4 or later).
 - VMAF was designed for SDR video; for HDR its score is only a rough guide.
 - Audio is copied as it is, even uncompressed PCM.
 
