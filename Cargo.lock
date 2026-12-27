@@ -1343,8 +1343,6 @@ dependencies = [
 [[package]]
 name = "jxl-encoder"
 version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "630118972a621da35a54494c7b0a1efb5d672cdc42f0b531cdff2ae9e20f4328"
 dependencies = [
  "archmage",
  "brotli",
